@@ -48,6 +48,7 @@ export function POSView() {
   const [layawayCustomerName, setLayawayCustomerName] = useState('');
   const [layawayCustomerPhone, setLayawayCustomerPhone] = useState('');
   const [layawayDeposit, setLayawayDeposit] = useState('');
+  const [layawayDate, setLayawayDate] = useState('');
   const [processingLayaway, setProcessingLayaway] = useState(false);
   const [completedLayaway, setCompletedLayaway] = useState<any>(null);
   const [printingRawBT, setPrintingRawBT] = useState(false);
@@ -385,6 +386,7 @@ export function POSView() {
       setLayawayCustomerPhone('');
     }
     setLayawayDeposit('');
+    setLayawayDate(customDate || '');
     setShowLayawayModal(true);
   };
 
@@ -407,8 +409,12 @@ export function POSView() {
 
     setProcessingLayaway(true);
     try {
-      // Expiration date: current date + 1 month
-      const expDate = new Date();
+      const creationDate = layawayDate
+        ? new Date(layawayDate).toISOString()
+        : (customDate ? new Date(customDate).toISOString() : new Date().toISOString());
+
+      // Expiration date: creation date + 1 month
+      const expDate = new Date(creationDate);
       expDate.setMonth(expDate.getMonth() + 1);
 
       const code = `APT-${Math.floor(100000 + Math.random() * 900000)}`;
@@ -428,7 +434,8 @@ export function POSView() {
         status: isCompleted ? 'completed' : 'pending',
         payment_method: paymentMethod,
         branch_id: sessionUser.branch_id || null,
-        cashier_id: sessionUser.id || null
+        cashier_id: sessionUser.id || null,
+        created_at: creationDate
       };
 
       const { data: layawayData, error: layawayError } = await supabase
@@ -460,7 +467,8 @@ export function POSView() {
           layaway_id: layawayData.id,
           amount: deposit,
           payment_method: paymentMethod,
-          cashier_id: sessionUser.id || null
+          cashier_id: sessionUser.id || null,
+          created_at: creationDate
         }]);
 
       if (payError) throw payError;
@@ -473,7 +481,8 @@ export function POSView() {
           branch_id: sessionUser.branch_id || null,
           cashier_id: sessionUser.id || null,
           customer_id: selectedCustomerId || null,
-          type: 'sale'
+          type: 'sale',
+          created_at: creationDate
         }]).select().single();
 
         if (!depSaleErr && insertedDepositSale) {
@@ -514,7 +523,7 @@ export function POSView() {
         deposit: deposit,
         remaining: remaining,
         expiration_date: expDate.toLocaleDateString('es-MX'),
-        date: new Date().toLocaleString('es-MX'),
+        date: new Date(creationDate).toLocaleString('es-MX'),
         payment_method: paymentMethod
       });
 
@@ -1447,6 +1456,21 @@ export function POSView() {
                   placeholder="Ej: 5512345678"
                   className="w-full p-3 border border-outline-variant rounded-xl bg-surface focus:ring-2 focus:ring-primary outline-none text-body-sm"
                 />
+              </div>
+
+              <div>
+                <label className="block text-body-sm font-semibold text-on-surface mb-1 flex items-center gap-1.5">
+                  <Clock size={16} className="text-primary" /> Fecha y Hora del Apartado (Opcional)
+                </label>
+                <input
+                  type="datetime-local"
+                  value={layawayDate}
+                  onChange={(e) => setLayawayDate(e.target.value)}
+                  className="w-full p-2.5 border border-outline-variant rounded-xl bg-surface focus:ring-2 focus:ring-primary outline-none text-body-sm font-mono cursor-pointer"
+                />
+                <p className="text-[11px] text-on-surface-variant mt-1">
+                  💡 Por defecto asigna el horario actual o la fecha seleccionada en el punto de venta.
+                </p>
               </div>
 
               <div className="bg-surface p-3 rounded-xl border border-outline-variant space-y-2 text-body-sm">

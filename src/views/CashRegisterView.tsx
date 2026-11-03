@@ -73,6 +73,18 @@ export function CashRegisterView() {
   const [deletePinError, setDeletePinError] = useState('');
   const [deletingClosedRegister, setDeletingClosedRegister] = useState(false);
 
+  // Close cut custom date & cutoff calculation
+  const [closingCustomDate, setClosingCustomDate] = useState('');
+  const [closingCutoffData, setClosingCutoffData] = useState<{
+    cash: number;
+    card: number;
+    transfer: number;
+    expenses: number;
+    totalSales: number;
+    expected: number;
+    diff: number;
+  } | null>(null);
+
   // History filters to optimize queries and avoid overfetching
   const [historyPeriod, setHistoryPeriod] = useState('all'); // 'all', 'today', 'week', 'month', 'last_month_end_to_this_month_end', 'custom'
   const [historyLimit, setHistoryLimit] = useState(15); // 10, 15, 30, 50, 100
@@ -580,6 +592,12 @@ export function CashRegisterView() {
     e.preventDefault();
     if (!currentRegister || !closingAmount) return;
 
+    const dt = new Date();
+    const tzOffset = dt.getTimezoneOffset() * 60000;
+    const localISO = (new Date(dt.getTime() - tzOffset)).toISOString().slice(0, 16);
+    setClosingCustomDate(localISO);
+    setClosingCutoffData(null);
+
     const expected = currentRegister.opening_amount + cashSales - cashExpenses;
     const actual = parseFloat(closingAmount);
     const difference = actual - expected;
@@ -591,11 +609,78 @@ export function CashRegisterView() {
     setShowCloseModal(true);
   };
 
+  const handleClosingDateChange = async (newDate: string) => {
+    setClosingCustomDate(newDate);
+    if (!currentRegister || !newDate) {
+      setClosingCutoffData(null);
+      return;
+    }
+    try {
+      const openedISO = new Date(currentRegister.opened_at).toISOString();
+      const closedISO = new Date(newDate).toISOString();
+
+      const [salesRes, expRes] = await Promise.all([
+        supabase
+          .from('sales')
+          .select('total, payment_method')
+          .eq('branch_id', selectedBranch)
+          .gte('created_at', openedISO)
+          .lte('created_at', closedISO),
+        supabase
+          .from('expenses')
+          .select('amount')
+          .eq('branch_id', selectedBranch)
+          .gte('date', openedISO)
+          .lte('date', closedISO)
+      ]);
+
+      let cashSum = 0;
+      let cardSum = 0;
+      let transSum = 0;
+      let grandTotal = 0;
+
+      if (salesRes.data) {
+        salesRes.data.forEach(s => {
+          const val = Number(s.total) || 0;
+          grandTotal += val;
+          const pm = (s.payment_method || '').toLowerCase().trim();
+          if (pm.includes('efectivo') || pm.includes('cash')) cashSum += val;
+          else if (pm.includes('tarjeta') || pm.includes('card') || pm.includes('débito') || pm.includes('debito') || pm.includes('crédito') || pm.includes('credito')) cardSum += val;
+          else if (pm.includes('transfer') || pm.includes('spei')) transSum += val;
+          else cashSum += val;
+        });
+      }
+
+      const expSum = expRes.data?.reduce((acc, e) => acc + (Number(e.amount) || 0), 0) || 0;
+      const expected = currentRegister.opening_amount + cashSum - expSum;
+      const actual = parseFloat(closingAmount) || 0;
+      const diff = actual - expected;
+
+      setCalculatedDiff(diff);
+      setClosingCutoffData({
+        cash: cashSum,
+        card: cardSum,
+        transfer: transSum,
+        expenses: expSum,
+        totalSales: grandTotal,
+        expected,
+        diff
+      });
+    } catch (err) {
+      console.error('Error recalculating cutoff totals:', err);
+    }
+  };
+
   const executeCloseRegister = async () => {
     if (!currentRegister || !closingAmount) return;
 
-    const expected = currentRegister.opening_amount + cashSales - cashExpenses;
+    const effectiveCashSales = closingCutoffData !== null ? closingCutoffData.cash : cashSales;
+    const effectiveCardSales = closingCutoffData !== null ? closingCutoffData.card : cardSales;
+    const effectiveTransferSales = closingCutoffData !== null ? closingCutoffData.transfer : transferSales;
+    const effectiveExpenses = closingCutoffData !== null ? closingCutoffData.expenses : cashExpenses;
+    const expected = currentRegister.opening_amount + effectiveCashSales - effectiveExpenses;
     const actual = parseFloat(closingAmount);
+    const diff = actual - expected;
     const nextOpening = parseFloat(nextOpeningAmount) || 0;
     const withdrawalAmount = Math.max(0, actual - nextOpening);
 
@@ -604,17 +689,19 @@ export function CashRegisterView() {
       ? `${closingNotes.trim()}\n${withdrawalStr}`
       : withdrawalStr;
 
+    const closedAtISO = closingCustomDate ? new Date(closingCustomDate).toISOString() : new Date().toISOString();
+
     const payload: any = {
       expected_closing_amount: expected,
       actual_closing_amount: actual,
-      difference: calculatedDiff,
+      difference: diff,
       notes: formattedNotes,
       status: 'closed',
-      closed_at: new Date().toISOString(),
-      cash_sales: cashSales,
-      card_sales: cardSales,
-      transfer_sales: transferSales,
-      cash_expenses: cashExpenses,
+      closed_at: closedAtISO,
+      cash_sales: effectiveCashSales,
+      card_sales: effectiveCardSales,
+      transfer_sales: effectiveTransferSales,
+      cash_expenses: effectiveExpenses,
       owner_withdrawal: withdrawalAmount,
       next_opening_amount: nextOpening
     };
@@ -638,6 +725,7 @@ export function CashRegisterView() {
     setClosingAmount('');
     setNextOpeningAmount('');
     setClosingNotes('');
+    setClosingCutoffData(null);
     setShowCloseModal(false);
     fetchRegisters();
   };
@@ -716,13 +804,25 @@ export function CashRegisterView() {
                     </div>
                   </div>
                   <div className="space-y-4">
+                    {new Date(currentRegister.opened_at) < new Date(new Date().setHours(0, 0, 0, 0)) && (
+                      <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-3 text-xs text-amber-800 space-y-1">
+                        <div className="font-bold flex items-center gap-1.5">
+                          <AlertTriangle size={15} className="text-amber-600 shrink-0" /> Turno de fecha anterior ({new Date(currentRegister.opened_at).toLocaleDateString('es-MX')})
+                        </div>
+                        <p className="text-[11px]">
+                          Esta caja sigue abierta y acumula las ventas desde su apertura. Al presionar <strong>Ejecutar Corte de Caja</strong> podrás fijar la fecha/hora de cierre del turno para separar las ventas de cada fecha.
+                        </p>
+                      </div>
+                    )}
                     <div className="flex justify-between items-center py-2 border-b border-outline-variant">
                       <span className="text-body-md text-on-surface-variant">Fondo Inicial</span>
                       <span className="text-title-md font-bold text-on-surface">${currentRegister.opening_amount.toFixed(2)}</span>
                     </div>
                     <div className="flex justify-between items-center py-2.5 border-b border-outline-variant bg-primary/10 px-3 rounded-lg border border-primary/20">
                       <div>
-                        <span className="text-body-md font-bold text-primary block">Total Ventas del Día</span>
+                        <span className="text-body-md font-bold text-primary block">
+                          {new Date(currentRegister.opened_at) < new Date(new Date().setHours(0, 0, 0, 0)) ? 'Total Ventas Acumuladas del Turno' : 'Total Ventas del Día'}
+                        </span>
                         <span className="text-[11px] text-on-surface-variant font-medium">Efectivo: ${cashSales.toFixed(2)} | Tarjeta: ${cardSales.toFixed(2)} | Transfer: ${transferSales.toFixed(2)}</span>
                       </div>
                       <span className="text-title-lg font-extrabold text-primary text-data-mono">+${totalDaySales.toFixed(2)}</span>
@@ -1000,13 +1100,41 @@ export function CashRegisterView() {
               <h3 className="font-bold flex items-center gap-2"><Lock size={20} /> Confirmar Corte de Caja</h3>
             </div>
             <div className="p-6">
+              {/* Fecha y Hora de Cierre del Turno */}
+              <div className="mb-4">
+                <label className="text-[11px] font-semibold text-on-surface-variant mb-1 flex items-center gap-1.5">
+                  <Clock size={14} className="text-primary" /> Fecha y Hora de Cierre del Turno
+                </label>
+                <input
+                  type="datetime-local"
+                  value={closingCustomDate}
+                  onChange={(e) => handleClosingDateChange(e.target.value)}
+                  className="w-full bg-surface border border-outline-variant rounded-lg h-9 px-3 text-xs font-mono font-medium outline-none focus:border-primary cursor-pointer"
+                />
+                <p className="text-[10px] text-on-surface-variant mt-1">
+                  💡 Ajusta esta fecha/hora si estás realizando un corte de un turno o día anterior para que las ventas posteriores no se mezclen.
+                </p>
+              </div>
+
               <div className="bg-surface-container-high p-3 rounded-xl border border-outline-variant mb-4 flex flex-col gap-2 text-xs">
                 <div className="flex justify-between">
                   <span className="text-on-surface-variant">Conteo Real en Cajón:</span>
                   <span className="font-bold text-data-mono text-on-surface">${(parseFloat(closingAmount) || 0).toFixed(2)}</span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-on-surface-variant">Fondo para Mañana:</span>
+                  <span className="text-on-surface-variant">Ventas Efectivo consideradas:</span>
+                  <span className="font-bold text-data-mono text-emerald-600">
+                    +${(closingCutoffData !== null ? closingCutoffData.cash : cashSales).toFixed(2)}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-on-surface-variant">Gastos considerados:</span>
+                  <span className="font-bold text-data-mono text-error">
+                    -${(closingCutoffData !== null ? closingCutoffData.expenses : cashExpenses).toFixed(2)}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-on-surface-variant">Fondo para Siguiente Turno:</span>
                   <span className="font-bold text-data-mono text-on-surface">${(parseFloat(nextOpeningAmount) || 0).toFixed(2)}</span>
                 </div>
                 <div className="flex justify-between pt-1.5 border-t border-outline-variant text-primary font-bold text-sm">

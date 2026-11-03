@@ -55,6 +55,7 @@ export function LayawaysView() {
   const [showAbonoModal, setShowAbonoModal] = useState(false);
   const [abonoAmount, setAbonoAmount] = useState('');
   const [abonoMethod, setAbonoMethod] = useState('Efectivo');
+  const [abonoCustomDate, setAbonoCustomDate] = useState('');
   const [processingAbono, setProcessingAbono] = useState(false);
 
   const sessionUser = JSON.parse(localStorage.getItem('raimen_pos_user') || '{}');
@@ -130,12 +131,15 @@ export function LayawaysView() {
 
     setProcessingAbono(true);
     try {
+      const abonoDateISO = abonoCustomDate ? new Date(abonoCustomDate).toISOString() : new Date().toISOString();
+
       // 1. Insert layaway_payment
       const { error: payErr } = await supabase.from('layaway_payments').insert([{
         layaway_id: selectedLayaway.id,
         amount: amount,
         payment_method: abonoMethod,
-        cashier_id: sessionUser.id
+        cashier_id: sessionUser.id,
+        created_at: abonoDateISO
       }]);
       if (payErr) throw payErr;
 
@@ -149,7 +153,8 @@ export function LayawaysView() {
           branch_id: branchId,
           cashier_id: cashierId,
           customer_id: selectedLayaway.customer_id || null,
-          type: 'sale'
+          type: 'sale',
+          created_at: abonoDateISO
         }]).select().single();
 
         if (!saleErr && insertedSale) {
@@ -193,6 +198,7 @@ export function LayawaysView() {
       setSelectedLayaway(updatedLayaway);
       setShowAbonoModal(false);
       setAbonoAmount('');
+      setAbonoCustomDate('');
       fetchLayaways();
       handleOpenDetail(updatedLayaway);
 
@@ -666,6 +672,21 @@ export function LayawaysView() {
                   <option value="Tarjeta">Tarjeta</option>
                   <option value="Transfer">Transferencia</option>
                 </select>
+              </div>
+
+              <div>
+                <label className="block text-body-sm font-semibold text-on-surface mb-1 flex items-center gap-1.5">
+                  <Clock size={16} className="text-primary" /> Fecha y Hora del Abono (Opcional)
+                </label>
+                <input
+                  type="datetime-local"
+                  value={abonoCustomDate}
+                  onChange={(e) => setAbonoCustomDate(e.target.value)}
+                  className="w-full p-2.5 border border-outline-variant rounded-xl bg-surface focus:ring-2 focus:ring-primary outline-none text-body-sm font-mono cursor-pointer"
+                />
+                <p className="text-[11px] text-on-surface-variant mt-1">
+                  💡 Deja en blanco para usar la fecha y hora actual.
+                </p>
               </div>
 
               <div className="pt-2 flex gap-3">

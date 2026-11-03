@@ -178,6 +178,34 @@ export function OrdersView() {
 
       if (saleErr) throw saleErr;
 
+      // Sincronizar fecha en apartado/abono si corresponde a un movimiento de apartado
+      try {
+        if (editItems.some(it => !it.product_id)) {
+          const oldDate = new Date(editingSale.created_at);
+          const windowStart = new Date(oldDate.getTime() - 15 * 60 * 1000).toISOString();
+          const windowEnd = new Date(oldDate.getTime() + 15 * 60 * 1000).toISOString();
+
+          const { data: matchedPayments } = await supabase
+            .from('layaway_payments')
+            .select('id, layaway_id')
+            .eq('amount', Number(editingSale.total))
+            .gte('created_at', windowStart)
+            .lte('created_at', windowEnd);
+
+          if (matchedPayments && matchedPayments.length > 0) {
+            for (const mp of matchedPayments) {
+              await supabase.from('layaway_payments').update({ created_at: createdAtISO }).eq('id', mp.id);
+              const { data: lay } = await supabase.from('layaways').select('id, created_at').eq('id', mp.layaway_id).single();
+              if (lay && Math.abs(new Date(lay.created_at).getTime() - oldDate.getTime()) < 15 * 60 * 1000) {
+                await supabase.from('layaways').update({ created_at: createdAtISO }).eq('id', lay.id);
+              }
+            }
+          }
+        }
+      } catch (syncErr) {
+        console.warn('Error sincronizando fecha con apartado:', syncErr);
+      }
+
       for (const item of editItems) {
         if (item.id) {
           const { error: itemErr } = await supabase
