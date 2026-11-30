@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '../lib/supabase';
-import { Lock, Unlock, DollarSign, Calculator, Edit3, Calendar, Clock, Trash2, AlertTriangle, RefreshCw, TrendingUp, TrendingDown } from 'lucide-react';
+import { Lock, Unlock, DollarSign, Calculator, Edit3, Calendar, Clock, Trash2, AlertTriangle, RefreshCw, TrendingUp, TrendingDown, Info, CheckCircle2 } from 'lucide-react';
 
 interface CashRegister {
   id: string;
@@ -84,6 +84,8 @@ export function CashRegisterView() {
     expected: number;
     diff: number;
   } | null>(null);
+  const [futureSalesTotal, setFutureSalesTotal] = useState(0);
+  const [futureSalesCount, setFutureSalesCount] = useState(0);
 
   // History filters to optimize queries and avoid overfetching
   const [historyPeriod, setHistoryPeriod] = useState('all'); // 'all', 'today', 'week', 'month', 'last_month_end_to_this_month_end', 'custom'
@@ -416,12 +418,17 @@ export function CashRegisterView() {
   }
 
   async function calculateCurrentTotals(openedAt: string) {
-    // Fetch All Sales since openedAt
+    const openDate = new Date(openedAt);
+    const endOfDay = new Date(openDate.getFullYear(), openDate.getMonth(), openDate.getDate(), 23, 59, 59, 999);
+    const endOfDayISO = endOfDay.toISOString();
+
+    // Fetch Sales strictly within the shift day (hasta las 11:59:59 p.m.)
     const { data: sales } = await supabase
       .from('sales')
       .select('total, payment_method')
       .eq('branch_id', selectedBranch)
-      .gte('created_at', openedAt);
+      .gte('created_at', openedAt)
+      .lte('created_at', endOfDayISO);
       
     let cashSum = 0;
     let cardSum = 0;
@@ -445,15 +452,32 @@ export function CashRegisterView() {
     setTransferSales(transferSum);
     setTotalDaySales(grandTotal);
 
-    // Fetch Cash Expenses since openedAt
+    // Fetch Cash Expenses strictly within the shift day (hasta las 11:59:59 p.m.)
     const { data: expenses } = await supabase
       .from('expenses')
       .select('amount')
       .eq('branch_id', selectedBranch)
-      .gte('date', openedAt);
+      .gte('date', openedAt)
+      .lte('date', endOfDayISO);
 
     const totalExp = expenses?.reduce((acc, e) => acc + (Number(e.amount) || 0), 0) || 0;
     setCashExpenses(totalExp);
+
+    // Detectar si existen ventas registradas con fechas posteriores a este turno
+    const { data: futureSales } = await supabase
+      .from('sales')
+      .select('total')
+      .eq('branch_id', selectedBranch)
+      .gt('created_at', endOfDayISO);
+
+    if (futureSales && futureSales.length > 0) {
+      const fSum = futureSales.reduce((acc, s) => acc + (Number(s.total) || 0), 0);
+      setFutureSalesTotal(fSum);
+      setFutureSalesCount(futureSales.length);
+    } else {
+      setFutureSalesTotal(0);
+      setFutureSalesCount(0);
+    }
   }
 
   const handleOpenRegister = async (e: React.FormEvent) => {
@@ -592,9 +616,23 @@ export function CashRegisterView() {
     e.preventDefault();
     if (!currentRegister || !closingAmount) return;
 
-    const dt = new Date();
-    const tzOffset = dt.getTimezoneOffset() * 60000;
-    const localISO = (new Date(dt.getTime() - tzOffset)).toISOString().slice(0, 16);
+    const openDate = new Date(currentRegister.opened_at);
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+
+    let localISO = '';
+    if (openDate < startOfToday) {
+      // Si la caja se abrió un día anterior, sugerir como hora de cierre las 23:59 de ese día
+      const endOfDay = new Date(openDate.getFullYear(), openDate.getMonth(), openDate.getDate(), 23, 59, 0, 0);
+      const tzOffset = endOfDay.getTimezoneOffset() * 60000;
+      localISO = (new Date(endOfDay.getTime() - tzOffset)).toISOString().slice(0, 16);
+    } else {
+      // Si la caja es de hoy, sugerir el momento actual
+      const dt = new Date();
+      const tzOffset = dt.getTimezoneOffset() * 60000;
+      localISO = (new Date(dt.getTime() - tzOffset)).toISOString().slice(0, 16);
+    }
+
     setClosingCustomDate(localISO);
     setClosingCutoffData(null);
 
@@ -805,15 +843,29 @@ export function CashRegisterView() {
                   </div>
                   <div className="space-y-4">
                     {new Date(currentRegister.opened_at) < new Date(new Date().setHours(0, 0, 0, 0)) && (
-                      <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-3 text-xs text-amber-800 space-y-1">
-                        <div className="font-bold flex items-center gap-1.5">
-                          <AlertTriangle size={15} className="text-amber-600 shrink-0" /> Turno de fecha anterior ({new Date(currentRegister.opened_at).toLocaleDateString('es-MX')})
+                      <div className="bg-emerald-500/10 border border-emerald-500/30 rounded-xl p-3 text-xs text-emerald-900 space-y-1">
+                        <div className="font-bold flex items-center gap-1.5 text-emerald-800">
+                          <CheckCircle2 size={16} className="text-emerald-600 shrink-0" />
+                          Caja del día {new Date(currentRegister.opened_at).toLocaleDateString('es-MX')} (Aislada hasta 11:59 p.m.)
                         </div>
-                        <p className="text-[11px]">
-                          Esta caja sigue abierta y acumula las ventas desde su apertura. Al presionar <strong>Ejecutar Corte de Caja</strong> podrás fijar la fecha/hora de cierre del turno para separar las ventas de cada fecha.
+                        <p className="text-[11px] text-emerald-800/80">
+                          Esta caja solo contabiliza las ventas y gastos pertenecientes al {new Date(currentRegister.opened_at).toLocaleDateString('es-MX')}. Las ventas registradas con fechas posteriores no se mezclan.
                         </p>
                       </div>
                     )}
+
+                    {futureSalesTotal > 0 && (
+                      <div className="bg-blue-500/10 border border-blue-500/30 rounded-xl p-3 text-xs text-blue-900 space-y-1">
+                        <div className="font-bold flex items-center gap-1.5 text-blue-700">
+                          <Info size={16} className="text-blue-600 shrink-0" />
+                          Ventas posteriores registradas: +${futureSalesTotal.toFixed(2)} ({futureSalesCount} {futureSalesCount === 1 ? 'venta' : 'ventas'})
+                        </div>
+                        <p className="text-[11px] text-blue-800/80">
+                          Estas ventas no se suman a este corte para que cuadres este día limpiamente. Se incluirán de forma automática cuando abras las cajas de sus respectivas fechas.
+                        </p>
+                      </div>
+                    )}
+
                     <div className="flex justify-between items-center py-2 border-b border-outline-variant">
                       <span className="text-body-md text-on-surface-variant">Fondo Inicial</span>
                       <span className="text-title-md font-bold text-on-surface">${currentRegister.opening_amount.toFixed(2)}</span>
@@ -821,7 +873,7 @@ export function CashRegisterView() {
                     <div className="flex justify-between items-center py-2.5 border-b border-outline-variant bg-primary/10 px-3 rounded-lg border border-primary/20">
                       <div>
                         <span className="text-body-md font-bold text-primary block">
-                          {new Date(currentRegister.opened_at) < new Date(new Date().setHours(0, 0, 0, 0)) ? 'Total Ventas Acumuladas del Turno' : 'Total Ventas del Día'}
+                          Ventas del Turno ({new Date(currentRegister.opened_at).toLocaleDateString('es-MX')})
                         </span>
                         <span className="text-[11px] text-on-surface-variant font-medium">Efectivo: ${cashSales.toFixed(2)} | Tarjeta: ${cardSales.toFixed(2)} | Transfer: ${transferSales.toFixed(2)}</span>
                       </div>
