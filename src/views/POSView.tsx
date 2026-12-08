@@ -1,8 +1,9 @@
 import React, { useState, useEffect } from 'react';
-import { Scan, Search, User, MoreVertical, Minus, Plus, Banknote, CreditCard, Landmark, Receipt, ShoppingBag, Loader2, Trash2, X, Calendar, Monitor, Tag, Percent, Bookmark, Clock, Share2, Edit3, DollarSign, RotateCcw, Check } from 'lucide-react';
+import { Scan, Search, User, MoreVertical, Minus, Plus, Banknote, CreditCard, Landmark, Receipt, ShoppingBag, Loader2, Trash2, X, Calendar, Monitor, Tag, Percent, Bookmark, Clock, Share2, Edit3, DollarSign, RotateCcw, Check, PackagePlus, Coins } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { Scanner } from '@yudiel/react-qr-scanner';
 import { AdminOverrideModal } from '../components/AdminOverrideModal';
+import { ProductModal } from '../components/ProductModal';
 import html2canvas from 'html2canvas';
 import { RAIMEN_LOGO_BASE64 } from '../lib/logoBase64';
 
@@ -25,12 +26,33 @@ interface Customer {
 }
 
 interface CartItem extends Product {
+  cartItemId: string;
+  productId: string | null;
+  isCustom?: boolean;
   qty: number;
   originalPrice?: number;
 }
 
+const DRAFT_CART_KEY = 'raimen_pos_draft_cart_v1';
+const CUSTOM_SALE_ITEMS_KEY = 'raimen_custom_sale_items_v1';
+const makeCartItemId = () => `line-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
 export function POSView() {
-  const [cart, setCart] = useState<CartItem[]>([]);
+  const [cart, setCart] = useState<CartItem[]>(() => {
+    try {
+      const saved = localStorage.getItem(DRAFT_CART_KEY);
+      if (!saved) return [];
+      const parsed = JSON.parse(saved);
+      if (!Array.isArray(parsed)) return [];
+      return parsed.map((item: any) => ({
+        ...item,
+        cartItemId: item.cartItemId || makeCartItemId(),
+        productId: item.isCustom ? null : (item.productId ?? item.id)
+      }));
+    } catch {
+      return [];
+    }
+  });
   const [products, setProducts] = useState<Product[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
@@ -68,7 +90,40 @@ export function POSView() {
   const [todaySalesTotal, setTodaySalesTotal] = useState(0);
   const [todaySalesCount, setTodaySalesCount] = useState(0);
 
+  // Quick product creation modal & custom concept ("Diferencia / Abono") modal
+  const [showQuickProductModal, setShowQuickProductModal] = useState(false);
+  const [showCustomItemModal, setShowCustomItemModal] = useState(false);
+  const [customItemName, setCustomItemName] = useState('Diferencia');
+  const [customItemPrice, setCustomItemPrice] = useState('');
+  const [customItemQty, setCustomItemQty] = useState('1');
+
   const sessionUser = JSON.parse(localStorage.getItem('raimen_pos_user') || '{}');
+
+  useEffect(() => {
+    try {
+      if (cart.length > 0) {
+        localStorage.setItem(DRAFT_CART_KEY, JSON.stringify(cart));
+      } else {
+        localStorage.removeItem(DRAFT_CART_KEY);
+      }
+    } catch (err) {
+      console.warn('Error guardando borrador de ticket:', err);
+    }
+  }, [cart]);
+
+  const fetchProducts = async () => {
+    try {
+      const { data, error } = await supabase
+        .from('products')
+        .select('*')
+        .eq('active', true)
+        .order('name');
+      if (error) throw error;
+      setProducts(data || []);
+    } catch (err) {
+      console.error('Error refrescando productos:', err);
+    }
+  };
 
   const fetchTodaySales = async () => {
     try {
@@ -150,7 +205,10 @@ export function POSView() {
 
   // State for modifying price of an item already in cart
   const [editingPriceItem, setEditingPriceItem] = useState<{
+    cartItemId: string;
     id: string;
+    productId: string | null;
+    isCustom?: boolean;
     name: string;
     sku: string;
     currentPrice: number;
@@ -159,40 +217,143 @@ export function POSView() {
     image?: string;
   } | null>(null);
   const [newPriceInput, setNewPriceInput] = useState<string>('');
+  const [splitSingleUnit, setSplitSingleUnit] = useState<boolean>(false);
 
   // State for "ask price when adding" toggle / prompt
   const [askPriceOnAdd, setAskPriceOnAdd] = useState<boolean>(false);
   const [pendingAddProduct, setPendingAddProduct] = useState<Product | null>(null);
   const [pendingPriceInput, setPendingPriceInput] = useState<string>('');
 
-  const updateQty = (id: string, delta: number) => {
-    setCart(cart.map(c => c.id === id ? { ...c, qty: Math.max(0, c.qty + delta) } : c).filter(c => c.qty > 0));
+  const updateQty = (cartItemId: string, delta: number) => {
+    setCart(prev => prev.map(c => c.cartItemId === cartItemId ? { ...c, qty: Math.max(0, c.qty + delta) } : c).filter(c => c.qty > 0));
   };
 
   const addToCart = (product: Product, customPrice?: number) => {
     if (product.stock <= 0) return;
-    const finalPrice = typeof customPrice === 'number' && !isNaN(customPrice) ? Math.max(0, customPrice) : product.price;
-    const existing = cart.find(c => c.id === product.id);
-    if (existing) {
-      if (typeof customPrice === 'number' && !isNaN(customPrice)) {
-        setCart(cart.map(c => c.id === product.id ? { ...c, qty: c.qty + 1, price: finalPrice } : c));
-      } else {
-        updateQty(product.id, 1);
+    const basePrice = Number(product.price) || 0;
+    const finalPrice = typeof customPrice === 'number' && !isNaN(customPrice) ? Math.max(0, customPrice) : basePrice;
+
+    setCart(prev => {
+      // Match ONLY if it's the same product AND has the exact same unit price!
+      // This allows having the same product multiple times in the same ticket at different prices (e.g. $15 and $20).
+      const existing = prev.find(c => !c.isCustom && c.productId === product.id && Math.abs(c.price - finalPrice) < 0.005);
+      if (existing) {
+        return prev.map(c => c.cartItemId === existing.cartItemId ? { ...c, qty: c.qty + 1 } : c);
       }
-    } else {
-      setCart([...cart, { ...product, price: finalPrice, originalPrice: product.price, qty: 1 }]);
-    }
+      return [
+        ...prev,
+        {
+          ...product,
+          cartItemId: makeCartItemId(),
+          productId: product.id,
+          isCustom: false,
+          price: finalPrice,
+          originalPrice: basePrice,
+          qty: 1
+        }
+      ];
+    });
   };
 
-  const updateItemPrice = (id: string, newPrice: number) => {
+  const handleOpenCustomItemModal = (defaultConcept: string = 'Diferencia') => {
+    setCustomItemName(defaultConcept);
+    setCustomItemPrice('');
+    setCustomItemQty('1');
+    setShowCustomItemModal(true);
+  };
+
+  const handleAddCustomItem = (e: React.FormEvent) => {
+    e.preventDefault();
+    const concept = customItemName.trim();
+    const parsedPrice = parseFloat(customItemPrice);
+    const parsedQty = Math.max(1, parseInt(customItemQty, 10) || 1);
+
+    if (!concept) {
+      alert('Por favor ingresa el concepto (ej. Diferencia o Abono).');
+      return;
+    }
+    if (isNaN(parsedPrice) || parsedPrice <= 0) {
+      alert('Por favor ingresa un monto válido mayor a $0.');
+      return;
+    }
+
+    const newCustomLine: CartItem = {
+      cartItemId: makeCartItemId(),
+      id: `custom-${Date.now()}`,
+      productId: null,
+      isCustom: true,
+      name: concept,
+      sku: 'CONCEPTO',
+      price: parsedPrice,
+      originalPrice: parsedPrice,
+      image: '',
+      stock: 999999,
+      category: 'Concepto',
+      qty: parsedQty
+    };
+
+    setCart(prev => [...prev, newCustomLine]);
+    setShowCustomItemModal(false);
+    setCustomItemName('Diferencia');
+    setCustomItemPrice('');
+    setCustomItemQty('1');
+  };
+
+  const updateItemPrice = (cartItemId: string, newPrice: number, splitOne: boolean = false) => {
     const validPrice = Math.max(0, isNaN(newPrice) ? 0 : newPrice);
-    setCart(cart.map(c => c.id === id ? { ...c, price: validPrice } : c));
+    setCart(prev => {
+      const targetIndex = prev.findIndex(c => c.cartItemId === cartItemId);
+      if (targetIndex === -1) return prev;
+      const target = prev[targetIndex];
+
+      // Option: Split 1 unit from a multi-qty line into a separate line at the new price
+      if (splitOne && target.qty > 1) {
+        if (Math.abs(target.price - validPrice) < 0.005) return prev;
+        const updated = prev.map((c, idx) => idx === targetIndex ? { ...c, qty: c.qty - 1 } : c);
+        const samePriceLineIdx = !target.isCustom
+          ? updated.findIndex(c => !c.isCustom && c.productId === target.productId && Math.abs(c.price - validPrice) < 0.005)
+          : -1;
+
+        if (samePriceLineIdx !== -1) {
+          return updated.map((c, idx) => idx === samePriceLineIdx ? { ...c, qty: c.qty + 1 } : c);
+        }
+
+        const splitLine: CartItem = {
+          ...target,
+          cartItemId: makeCartItemId(),
+          price: validPrice,
+          qty: 1
+        };
+        const result = [...updated];
+        result.splice(targetIndex + 1, 0, splitLine);
+        return result;
+      }
+
+      // Standard update: change price of the whole line.
+      // If another non-custom line of the same product already has this exact price, merge cleanly.
+      const duplicateIdx = !target.isCustom
+        ? prev.findIndex(c => c.cartItemId !== cartItemId && !c.isCustom && c.productId === target.productId && Math.abs(c.price - validPrice) < 0.005)
+        : -1;
+
+      if (duplicateIdx !== -1) {
+        return prev
+          .map((c, idx) => idx === duplicateIdx ? { ...c, qty: c.qty + target.qty } : c)
+          .filter(c => c.cartItemId !== cartItemId);
+      }
+
+      return prev.map(c => c.cartItemId === cartItemId ? { ...c, price: validPrice } : c);
+    });
   };
 
   const handleOpenPriceModal = (item: CartItem) => {
-    const orig = item.originalPrice ?? (products.find(p => p.id === item.id)?.price ?? item.price);
+    const orig = item.isCustom
+      ? item.price
+      : (item.originalPrice ?? (products.find(p => p.id === item.productId)?.price ?? item.price));
     setEditingPriceItem({
+      cartItemId: item.cartItemId,
       id: item.id,
+      productId: item.productId,
+      isCustom: item.isCustom,
       name: item.name,
       sku: item.sku,
       currentPrice: item.price,
@@ -201,6 +362,7 @@ export function POSView() {
       image: item.image
     });
     setNewPriceInput(item.price.toString());
+    setSplitSingleUnit(false);
   };
 
   const handleSavePriceModal = (e?: React.FormEvent) => {
@@ -208,9 +370,10 @@ export function POSView() {
     if (!editingPriceItem) return;
     const p = parseFloat(newPriceInput);
     if (!isNaN(p) && p >= 0) {
-      updateItemPrice(editingPriceItem.id, p);
+      updateItemPrice(editingPriceItem.cartItemId, p, splitSingleUnit);
     }
     setEditingPriceItem(null);
+    setSplitSingleUnit(false);
   };
 
   const handleProductClick = (product: Product) => {
@@ -232,12 +395,12 @@ export function POSView() {
     setPendingAddProduct(null);
   };
 
-  const requestRemoveFromCart = (id: string) => {
-    executeRemoveFromCart(id);
+  const requestRemoveFromCart = (cartItemId: string) => {
+    executeRemoveFromCart(cartItemId);
   };
 
-  const executeRemoveFromCart = (id: string) => {
-    setCart(cart.filter(c => c.id !== id));
+  const executeRemoveFromCart = (cartItemId: string) => {
+    setCart(prev => prev.filter(c => c.cartItemId !== cartItemId));
     setAdminAction(null);
   };
 
@@ -280,10 +443,12 @@ export function POSView() {
 
   const sumProducts = cart.reduce((acc, item) => acc + (item.price * item.qty), 0);
   const totalItems = cart.reduce((acc, item) => acc + item.qty, 0);
+  const regularItemsCount = cart.filter(i => !i.isCustom).reduce((acc, item) => acc + item.qty, 0);
+  const regularSum = cart.filter(i => !i.isCustom).reduce((acc, item) => acc + (item.price * item.qty), 0);
   
-  // Auto discount: 3+ items and sum > 350 -> 5%
-  const autoDiscountEligible = totalItems >= 3 && sumProducts > 350;
-  const autoDiscountAmount = autoDiscountEligible ? sumProducts * 0.05 : 0;
+  // Auto discount: 3+ regular products and sum > 350 -> 5% (excludes custom conceptos like Diferencia/Abono)
+  const autoDiscountEligible = regularItemsCount >= 3 && regularSum > 350;
+  const autoDiscountAmount = autoDiscountEligible ? regularSum * 0.05 : 0;
 
   // Manual discount calculation
   let manualDiscountAmount = 0;
@@ -331,19 +496,65 @@ export function POSView() {
         
       if (saleError) throw saleError;
       
-      // 2. Insert Sale Items
-      const saleItems = cart.map(item => ({
+      // 2. Insert Sale Items (supports custom concepts with product_id: null and multiple prices for same product)
+      const saleItemsBase = cart.map(item => ({
         sale_id: saleData.id,
-        product_id: item.id,
+        product_id: item.isCustom ? null : item.productId,
         quantity: item.qty,
         price_at_time: item.price
       }));
-      
-      const { error: itemsError } = await supabase
-        .from('sale_items')
-        .insert(saleItems);
-        
-      if (itemsError) throw itemsError;
+
+      const hasCustomItems = cart.some(item => item.isCustom);
+      let insertedItems: any[] | null = null;
+
+      if (hasCustomItems) {
+        const saleItemsWithName = cart.map(item => ({
+          sale_id: saleData.id,
+          product_id: item.isCustom ? null : item.productId,
+          quantity: item.qty,
+          price_at_time: item.price,
+          custom_name: item.isCustom ? item.name : null
+        }));
+
+        const { data: insCustom, error: customErr } = await supabase
+          .from('sale_items')
+          .insert(saleItemsWithName)
+          .select('id');
+
+        if (!customErr) {
+          insertedItems = insCustom;
+        } else {
+          // Fallback if custom_name column is not yet added in Supabase
+          const { data: insFallback, error: itemsError } = await supabase
+            .from('sale_items')
+            .insert(saleItemsBase)
+            .select('id');
+          if (itemsError) throw itemsError;
+          insertedItems = insFallback;
+        }
+      } else {
+        const { data: insStd, error: itemsError } = await supabase
+          .from('sale_items')
+          .insert(saleItemsBase)
+          .select('id');
+        if (itemsError) throw itemsError;
+        insertedItems = insStd;
+      }
+
+      // Persist custom concept names locally as fallback for OrdersView history
+      if (hasCustomItems && insertedItems && insertedItems.length === cart.length) {
+        try {
+          const existingMap = JSON.parse(localStorage.getItem(CUSTOM_SALE_ITEMS_KEY) || '{}');
+          cart.forEach((item, idx) => {
+            if (item.isCustom && insertedItems![idx]?.id) {
+              existingMap[insertedItems![idx].id] = item.name;
+            }
+          });
+          localStorage.setItem(CUSTOM_SALE_ITEMS_KEY, JSON.stringify(existingMap));
+        } catch (e) {
+          console.warn('Error guardando nombres de conceptos locales:', e);
+        }
+      }
       
       // Prepare ticket data
       setCompletedSale({
@@ -363,9 +574,11 @@ export function POSView() {
       });
 
       setCart([]);
+      localStorage.removeItem(DRAFT_CART_KEY);
       setManualDiscountEnabled(false);
       setTodaySalesTotal(prev => prev + total);
       setTodaySalesCount(prev => prev + 1);
+      fetchProducts();
       
     } catch (err) {
       console.error('Error procesando venta:', err);
@@ -446,10 +659,10 @@ export function POSView() {
 
       if (layawayError) throw layawayError;
 
-      // 2. Insert items
+      // 2. Insert items (custom concepts get product_id: null)
       const itemsPayload = cart.map(item => ({
         layaway_id: layawayData.id,
-        product_id: item.id,
+        product_id: item.isCustom ? null : item.productId,
         quantity: item.qty,
         price: item.price
       }));
@@ -497,18 +710,24 @@ export function POSView() {
         console.warn('Error al registrar anticipo de apartado en ventas:', depErr);
       }
 
-      // 4. Deduct reserved stock
+      // 4. Deduct reserved stock (aggregate per productId and skip custom concepts)
+      const stockDeductions: Record<string, number> = {};
       for (const item of cart) {
+        if (item.isCustom || !item.productId) continue;
+        stockDeductions[item.productId] = (stockDeductions[item.productId] || 0) + item.qty;
+      }
+
+      for (const [prodId, qtyToDeduct] of Object.entries(stockDeductions)) {
         const { data: prod } = await supabase
           .from('products')
           .select('stock')
-          .eq('id', item.id)
+          .eq('id', prodId)
           .single();
         if (prod) {
           await supabase
             .from('products')
-            .update({ stock: Math.max(0, (prod.stock || 0) - item.qty) })
-            .eq('id', item.id);
+            .update({ stock: Math.max(0, (prod.stock || 0) - qtyToDeduct) })
+            .eq('id', prodId);
         }
       }
 
@@ -529,7 +748,9 @@ export function POSView() {
 
       setShowLayawayModal(false);
       setCart([]);
+      localStorage.removeItem(DRAFT_CART_KEY);
       setManualDiscountEnabled(false);
+      fetchProducts();
     } catch (err) {
       console.error('Error al crear el apartado:', err);
       alert('Hubo un error al procesar el apartado.');
@@ -593,35 +814,55 @@ export function POSView() {
 
         {/* Product Grid */}
         <section className="w-full xl:w-2/3 flex flex-col lg:h-full">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4">
-            <div className="flex items-center gap-3">
-              <h2 className="text-title-md text-primary">Más Vendidos</h2>
-              <button
-                type="button"
-                onClick={() => setAskPriceOnAdd(!askPriceOnAdd)}
-                className={`px-2.5 py-1 rounded-full text-[11px] font-bold transition-all flex items-center gap-1.5 border shadow-xs ${
-                  askPriceOnAdd
-                    ? 'bg-amber-500 text-white border-amber-600 ring-2 ring-amber-400/30'
-                    : 'bg-surface text-on-surface-variant border-outline-variant hover:border-primary hover:text-primary'
-                }`}
-                title="Activar para ingresar el precio al hacer clic en cualquier producto"
-              >
-                <Edit3 size={12} />
-                <span>{askPriceOnAdd ? 'Pedir precio al añadir: ACTIVADO' : 'Editar precio al añadir'}</span>
-              </button>
-              {cart.length > 0 && (
+          <div className="flex flex-col gap-2.5 mb-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-title-md text-primary">Más Vendidos</h2>
                 <button
                   type="button"
-                  onClick={() => {
-                    const el = document.getElementById('pos-cart-section');
-                    if (el) el.scrollIntoView({ behavior: 'smooth' });
-                  }}
-                  className="lg:hidden px-3 py-1 bg-primary text-on-primary rounded-full text-xs font-bold flex items-center gap-1 shadow-md animate-bounce"
+                  onClick={() => setShowQuickProductModal(true)}
+                  className="px-3 py-1.5 rounded-full text-[11px] font-bold transition-all flex items-center gap-1.5 bg-primary text-on-primary hover:opacity-90 shadow-sm"
+                  title="Registrar un producto nuevo en el inventario sin salir de ventas ni perder el ticket"
                 >
-                  <Bookmark size={13} />
-                  <span>Ver Carrito ({cart.reduce((a, b) => a + b.qty, 0)})</span>
+                  <PackagePlus size={13} />
+                  <span>+ Nuevo Producto</span>
                 </button>
-              )}
+                <button
+                  type="button"
+                  onClick={() => handleOpenCustomItemModal('Diferencia')}
+                  className="px-3 py-1.5 rounded-full text-[11px] font-bold transition-all flex items-center gap-1.5 bg-emerald-600 text-white hover:bg-emerald-700 shadow-sm"
+                  title="Añadir una diferencia, abono sin apartado o concepto libre al ticket"
+                >
+                  <Coins size={13} />
+                  <span>+ Diferencia / Abono</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAskPriceOnAdd(!askPriceOnAdd)}
+                  className={`px-2.5 py-1.5 rounded-full text-[11px] font-bold transition-all flex items-center gap-1.5 border shadow-xs ${
+                    askPriceOnAdd
+                      ? 'bg-amber-500 text-white border-amber-600 ring-2 ring-amber-400/30'
+                      : 'bg-surface text-on-surface-variant border-outline-variant hover:border-primary hover:text-primary'
+                  }`}
+                  title="Activar para ingresar el precio al hacer clic en cualquier producto"
+                >
+                  <Edit3 size={12} />
+                  <span>{askPriceOnAdd ? 'Pedir precio al añadir: ACTIVADO' : 'Editar precio al añadir'}</span>
+                </button>
+                {cart.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const el = document.getElementById('pos-cart-section');
+                      if (el) el.scrollIntoView({ behavior: 'smooth' });
+                    }}
+                    className="lg:hidden px-3 py-1.5 bg-primary text-on-primary rounded-full text-xs font-bold flex items-center gap-1 shadow-md animate-bounce"
+                  >
+                    <Bookmark size={13} />
+                    <span>Ver Carrito ({cart.reduce((a, b) => a + b.qty, 0)})</span>
+                  </button>
+                )}
+              </div>
             </div>
             <div className="flex gap-2 overflow-x-auto custom-scrollbar pb-1">
               {categories.map(cat => (
@@ -714,20 +955,69 @@ export function POSView() {
               />
             </div>
           </div>
+          <div className="flex items-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => handleOpenCustomItemModal('Diferencia')}
+              className="flex-1 py-1.5 px-2.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors"
+              title="Añadir concepto de Diferencia, Abono o Anticipo sin producto"
+            >
+              <Coins size={14} />
+              <span>+ Diferencia / Abono</span>
+            </button>
+            {cart.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (confirm('¿Vaciar el ticket actual?')) {
+                    setCart([]);
+                    setManualDiscountEnabled(false);
+                  }
+                }}
+                className="py-1.5 px-2.5 rounded-lg border border-error/30 bg-error/5 hover:bg-error/15 text-error text-xs font-bold flex items-center justify-center gap-1 transition-colors"
+                title="Limpiar ticket actual"
+              >
+                <Trash2 size={13} />
+                <span>Vaciar</span>
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-3">
+          {cart.length === 0 && (
+            <div className="flex-1 flex flex-col items-center justify-center text-center py-8 text-on-surface-variant/70 gap-2">
+              <ShoppingBag size={32} className="opacity-35" />
+              <p className="text-body-sm font-medium">Ticket vacío</p>
+              <p className="text-[11px] max-w-[220px]">Selecciona productos del catálogo o usa <strong>+ Diferencia / Abono</strong> para agregar un monto libre.</p>
+            </div>
+          )}
           {cart.map((item) => {
-            const origPrice = item.originalPrice ?? (products.find(p => p.id === item.id)?.price ?? item.price);
-            const isPriceModified = Math.abs(origPrice - item.price) > 0.01;
+            const origPrice = item.isCustom
+              ? item.price
+              : (item.originalPrice ?? (products.find(p => p.id === item.productId)?.price ?? item.price));
+            const isPriceModified = !item.isCustom && Math.abs(origPrice - item.price) > 0.01;
 
             return (
-              <div key={item.id} className="flex items-center gap-3 py-2 border-b border-outline-variant border-dashed last:border-0">
-                <div className="w-12 h-12 bg-surface-variant rounded-md overflow-hidden flex-shrink-0">
-                  <img src={item.image} className="w-full h-full object-cover" alt={item.name} />
+              <div key={item.cartItemId} className="flex items-center gap-3 py-2 border-b border-outline-variant border-dashed last:border-0">
+                <div className={`w-12 h-12 rounded-md overflow-hidden flex-shrink-0 flex items-center justify-center ${item.isCustom ? 'bg-emerald-500/15 text-emerald-700 border border-emerald-500/30' : 'bg-surface-variant'}`}>
+                  {item.isCustom ? (
+                    <Coins size={22} />
+                  ) : item.image ? (
+                    <img src={item.image} className="w-full h-full object-cover" alt={item.name} />
+                  ) : (
+                    <ShoppingBag size={20} className="text-primary opacity-50" />
+                  )}
                 </div>
                 <div className="flex-1 min-w-0">
-                  <h4 className="text-body-sm font-semibold text-on-surface truncate">{item.name}</h4>
+                  <div className="flex items-center gap-1.5">
+                    <h4 className="text-body-sm font-semibold text-on-surface truncate">{item.name}</h4>
+                    {item.isCustom && (
+                      <span className="shrink-0 text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700">
+                        Concepto
+                      </span>
+                    )}
+                  </div>
                   <div className="flex flex-wrap items-center gap-1.5 mt-1">
                     <button
                       type="button"
@@ -737,7 +1027,7 @@ export function POSView() {
                           ? 'bg-amber-500/10 border-amber-500/40 text-amber-700 dark:text-amber-300 font-bold'
                           : 'bg-surface-container hover:bg-primary-fixed/30 border-outline-variant hover:border-primary text-on-surface-variant hover:text-primary font-medium'
                       }`}
-                      title="Haz clic para modificar el precio de este producto"
+                      title="Haz clic para modificar el precio o separar 1 unidad con otro precio"
                     >
                       <span className="text-data-mono text-[11px]">${item.price.toFixed(2)}</span>
                       <Edit3 size={11} className="opacity-70" />
@@ -753,12 +1043,12 @@ export function POSView() {
                 <div className="flex flex-col items-end gap-1 flex-shrink-0">
                   <div className="flex items-center gap-2">
                     <span className="text-data-mono font-bold text-primary">${(item.price * item.qty).toFixed(2)}</span>
-                    <button onClick={() => requestRemoveFromCart(item.id)} className="text-error hover:bg-error-container p-1 rounded-md transition-colors" title="Eliminar"><Trash2 size={16} /></button>
+                    <button onClick={() => requestRemoveFromCart(item.cartItemId)} className="text-error hover:bg-error-container p-1 rounded-md transition-colors" title="Eliminar"><Trash2 size={16} /></button>
                   </div>
                   <div className="flex items-center bg-surface-container rounded-full overflow-hidden border border-outline-variant">
-                    <button onClick={() => updateQty(item.id, -1)} className="w-6 h-6 flex items-center justify-center hover:bg-surface-variant text-on-surface"><Minus size={14} /></button>
+                    <button onClick={() => updateQty(item.cartItemId, -1)} className="w-6 h-6 flex items-center justify-center hover:bg-surface-variant text-on-surface"><Minus size={14} /></button>
                     <span className="w-6 text-center text-body-sm text-[12px]">{item.qty}</span>
-                    <button onClick={() => updateQty(item.id, 1)} className="w-6 h-6 flex items-center justify-center hover:bg-surface-variant text-on-surface"><Plus size={14} /></button>
+                    <button onClick={() => updateQty(item.cartItemId, 1)} className="w-6 h-6 flex items-center justify-center hover:bg-surface-variant text-on-surface"><Plus size={14} /></button>
                   </div>
                 </div>
               </div>
@@ -900,10 +1190,13 @@ export function POSView() {
                     <tr className="text-left"><th className="pb-2">Cant</th><th className="pb-2">Descripción</th><th className="text-right pb-2">Importe</th></tr>
                   </thead>
                   <tbody>
-                    {completedSale.items.map((item: any) => (
-                      <tr key={item.id}>
+                    {completedSale.items.map((item: any, idx: number) => (
+                      <tr key={item.cartItemId || `${item.id}-${idx}`}>
                         <td className="align-top py-1 pr-2">{item.qty}</td>
-                        <td className="align-top py-1">{item.name}</td>
+                        <td className="align-top py-1">
+                          {item.name}
+                          {item.qty > 1 && <span className="text-[10px] text-black/60 block">(${item.price.toFixed(2)} c/u)</span>}
+                        </td>
                         <td className="align-top text-right py-1">${(item.price * item.qty).toFixed(2)}</td>
                       </tr>
                     ))}
@@ -1283,17 +1576,44 @@ export function POSView() {
 
             {/* Cart items scrollable area */}
             <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-3 min-h-[150px]">
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMobileCartModal(false);
+                    handleOpenCustomItemModal('Diferencia');
+                  }}
+                  className="flex-1 py-2 px-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 text-xs font-bold flex items-center justify-center gap-1.5"
+                >
+                  <Coins size={14} /> + Diferencia / Abono
+                </button>
+              </div>
               {cart.map((item) => {
-                const origPrice = item.originalPrice ?? (products.find(p => p.id === item.id)?.price ?? item.price);
-                const isPriceModified = Math.abs(origPrice - item.price) > 0.01;
+                const origPrice = item.isCustom
+                  ? item.price
+                  : (item.originalPrice ?? (products.find(p => p.id === item.productId)?.price ?? item.price));
+                const isPriceModified = !item.isCustom && Math.abs(origPrice - item.price) > 0.01;
 
                 return (
-                  <div key={item.id} className="flex items-center gap-3 py-2 border-b border-outline-variant border-dashed last:border-0">
-                    <div className="w-12 h-12 bg-surface-variant rounded-md overflow-hidden flex-shrink-0">
-                      <img src={item.image} className="w-full h-full object-cover" alt={item.name} />
+                  <div key={item.cartItemId} className="flex items-center gap-3 py-2 border-b border-outline-variant border-dashed last:border-0">
+                    <div className={`w-12 h-12 rounded-md overflow-hidden flex-shrink-0 flex items-center justify-center ${item.isCustom ? 'bg-emerald-500/15 text-emerald-700 border border-emerald-500/30' : 'bg-surface-variant'}`}>
+                      {item.isCustom ? (
+                        <Coins size={22} />
+                      ) : item.image ? (
+                        <img src={item.image} className="w-full h-full object-cover" alt={item.name} />
+                      ) : (
+                        <ShoppingBag size={20} className="text-primary opacity-50" />
+                      )}
                     </div>
                     <div className="flex-1 min-w-0">
-                      <h4 className="text-body-sm font-semibold text-on-surface truncate">{item.name}</h4>
+                      <div className="flex items-center gap-1.5">
+                        <h4 className="text-body-sm font-semibold text-on-surface truncate">{item.name}</h4>
+                        {item.isCustom && (
+                          <span className="shrink-0 text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700">
+                            Concepto
+                          </span>
+                        )}
+                      </div>
                       <div className="flex flex-wrap items-center gap-1.5 mt-1">
                         <button
                           type="button"
@@ -1303,7 +1623,7 @@ export function POSView() {
                               ? 'bg-amber-500/10 border-amber-500/40 text-amber-700 dark:text-amber-300 font-bold'
                               : 'bg-surface-container hover:bg-primary-fixed/30 border-outline-variant hover:border-primary text-on-surface-variant hover:text-primary font-medium'
                           }`}
-                          title="Haz clic para modificar el precio de este producto"
+                          title="Haz clic para modificar el precio o separar 1 unidad"
                         >
                           <span className="text-data-mono text-[11px]">${item.price.toFixed(2)}</span>
                           <Edit3 size={11} className="opacity-70" />
@@ -1319,12 +1639,12 @@ export function POSView() {
                     <div className="flex flex-col items-end gap-1 flex-shrink-0">
                       <div className="flex items-center gap-2">
                         <span className="text-data-mono font-bold text-primary">${(item.price * item.qty).toFixed(2)}</span>
-                        <button onClick={() => requestRemoveFromCart(item.id)} className="text-error hover:bg-error-container p-1 rounded-md transition-colors"><Trash2 size={16} /></button>
+                        <button onClick={() => requestRemoveFromCart(item.cartItemId)} className="text-error hover:bg-error-container p-1 rounded-md transition-colors"><Trash2 size={16} /></button>
                       </div>
                       <div className="flex items-center bg-surface-container rounded-full overflow-hidden border border-outline-variant">
-                        <button onClick={() => updateQty(item.id, -1)} className="w-7 h-7 flex items-center justify-center hover:bg-surface-variant text-on-surface"><Minus size={14} /></button>
+                        <button onClick={() => updateQty(item.cartItemId, -1)} className="w-7 h-7 flex items-center justify-center hover:bg-surface-variant text-on-surface"><Minus size={14} /></button>
                         <span className="w-7 text-center text-body-sm font-bold text-[12px]">{item.qty}</span>
-                        <button onClick={() => updateQty(item.id, 1)} className="w-7 h-7 flex items-center justify-center hover:bg-surface-variant text-on-surface"><Plus size={14} /></button>
+                        <button onClick={() => updateQty(item.cartItemId, 1)} className="w-7 h-7 flex items-center justify-center hover:bg-surface-variant text-on-surface"><Plus size={14} /></button>
                       </div>
                     </div>
                   </div>
@@ -1587,8 +1907,8 @@ export function POSView() {
                     <tr className="text-left border-b border-black/20"><th className="pb-1">Cant</th><th className="pb-1">Producto</th><th className="text-right pb-1">Importe</th></tr>
                   </thead>
                   <tbody>
-                    {completedLayaway.items.map((item: any) => (
-                      <tr key={item.id}>
+                    {completedLayaway.items.map((item: any, idx: number) => (
+                      <tr key={item.cartItemId || `${item.id}-${idx}`}>
                         <td className="align-top py-1 pr-2">{item.qty}</td>
                         <td className="align-top py-1">{item.name}</td>
                         <td className="align-top text-right py-1">${(item.price * item.qty).toFixed(2)}</td>
@@ -1746,7 +2066,11 @@ export function POSView() {
             </div>
 
             <div className="flex items-center gap-3 p-3 bg-surface-container-high rounded-xl mb-4 border border-outline-variant/60">
-              {editingPriceItem.image ? (
+              {editingPriceItem.isCustom ? (
+                <div className="w-12 h-12 rounded-lg bg-emerald-500/15 text-emerald-700 flex items-center justify-center shrink-0">
+                  <Coins size={22} />
+                </div>
+              ) : editingPriceItem.image ? (
                 <img src={editingPriceItem.image} alt={editingPriceItem.name} className="w-12 h-12 object-cover rounded-lg shrink-0" />
               ) : (
                 <div className="w-12 h-12 rounded-lg bg-surface-variant flex items-center justify-center shrink-0">
@@ -1756,9 +2080,11 @@ export function POSView() {
               <div className="min-w-0 flex-1">
                 <p className="text-body-sm font-bold text-on-surface truncate">{editingPriceItem.name}</p>
                 <p className="text-[10px] text-on-surface-variant font-mono">SKU: {editingPriceItem.sku}</p>
-                <p className="text-[11px] text-on-surface-variant mt-0.5">
-                  Precio de Catálogo: <strong className="text-on-surface font-mono">${editingPriceItem.originalPrice.toFixed(2)}</strong>
-                </p>
+                {!editingPriceItem.isCustom && (
+                  <p className="text-[11px] text-on-surface-variant mt-0.5">
+                    Precio de Catálogo: <strong className="text-on-surface font-mono">${editingPriceItem.originalPrice.toFixed(2)}</strong>
+                  </p>
+                )}
               </div>
             </div>
 
@@ -1784,45 +2110,65 @@ export function POSView() {
                 </div>
               </div>
 
-              {/* Accesos rápidos de descuento */}
-              <div>
-                <label className="block text-[11px] font-semibold text-on-surface-variant mb-1.5">
-                  Descuentos rápidos o restablecer:
+              {editingPriceItem.qty > 1 && (
+                <label className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={splitSingleUnit}
+                    onChange={(e) => setSplitSingleUnit(e.target.checked)}
+                    className="mt-0.5 w-4 h-4 accent-amber-600 rounded cursor-pointer"
+                  />
+                  <div className="text-xs leading-snug">
+                    <span className="font-bold text-amber-800 block">Aplicar solo a 1 unidad (separar línea)</span>
+                    <span className="text-amber-700/90 text-[11px]">
+                      Deja {editingPriceItem.qty - 1} {editingPriceItem.qty - 1 === 1 ? 'unidad' : 'unidades'} a ${editingPriceItem.currentPrice.toFixed(2)} y crea una línea aparte para 1 unidad con este nuevo precio.
+                    </span>
+                  </div>
                 </label>
-                <div className="grid grid-cols-4 gap-1.5">
-                  {[5, 10, 15, 20].map((pct) => {
-                    const discounted = Math.max(0, editingPriceItem.originalPrice * (1 - pct / 100));
-                    return (
-                      <button
-                        type="button"
-                        key={pct}
-                        onClick={() => setNewPriceInput(discounted.toFixed(2))}
-                        className="py-1.5 text-[11px] font-bold rounded-lg border border-outline-variant bg-surface hover:bg-primary-fixed hover:border-primary hover:text-primary transition-all text-on-surface"
-                      >
-                        -{pct}%
-                      </button>
-                    );
-                  })}
+              )}
+
+              {/* Accesos rápidos de descuento */}
+              {!editingPriceItem.isCustom && (
+                <div>
+                  <label className="block text-[11px] font-semibold text-on-surface-variant mb-1.5">
+                    Descuentos rápidos o restablecer:
+                  </label>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {[5, 10, 15, 20].map((pct) => {
+                      const discounted = Math.max(0, editingPriceItem.originalPrice * (1 - pct / 100));
+                      return (
+                        <button
+                          type="button"
+                          key={pct}
+                          onClick={() => setNewPriceInput(discounted.toFixed(2))}
+                          className="py-1.5 text-[11px] font-bold rounded-lg border border-outline-variant bg-surface hover:bg-primary-fixed hover:border-primary hover:text-primary transition-all text-on-surface"
+                        >
+                          -{pct}%
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="mt-1.5 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => setNewPriceInput(editingPriceItem.originalPrice.toFixed(2))}
+                      className="text-[11px] text-primary hover:underline font-semibold flex items-center gap-1"
+                    >
+                      <RotateCcw size={12} /> Restablecer precio original (${editingPriceItem.originalPrice.toFixed(2)})
+                    </button>
+                  </div>
                 </div>
-                <div className="mt-1.5 flex justify-end">
-                  <button
-                    type="button"
-                    onClick={() => setNewPriceInput(editingPriceItem.originalPrice.toFixed(2))}
-                    className="text-[11px] text-primary hover:underline font-semibold flex items-center gap-1"
-                  >
-                    <RotateCcw size={12} /> Restablecer precio original (${editingPriceItem.originalPrice.toFixed(2)})
-                  </button>
-                </div>
-              </div>
+              )}
 
               {/* Vista previa de subtotal del artículo */}
               {(() => {
                 const parsed = parseFloat(newPriceInput);
                 const validP = !isNaN(parsed) && parsed >= 0 ? parsed : 0;
+                const previewQty = splitSingleUnit ? 1 : editingPriceItem.qty;
                 return (
                   <div className="bg-surface p-2.5 rounded-lg border border-outline-variant text-body-sm flex justify-between items-center">
-                    <span className="text-on-surface-variant text-xs">Subtotal ({editingPriceItem.qty} {editingPriceItem.qty === 1 ? 'unidad' : 'unidades'}):</span>
-                    <span className="font-mono font-bold text-primary text-sm">${(validP * editingPriceItem.qty).toFixed(2)}</span>
+                    <span className="text-on-surface-variant text-xs">Subtotal ({previewQty} {previewQty === 1 ? 'unidad' : 'unidades'}):</span>
+                    <span className="font-mono font-bold text-primary text-sm">${(validP * previewQty).toFixed(2)}</span>
                   </div>
                 );
               })()}
@@ -1949,6 +2295,139 @@ export function POSView() {
             </form>
           </div>
         </div>
+      )}
+
+      {/* Modal para Añadir Diferencia / Abono / Concepto Libre */}
+      {showCustomItemModal && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-[220] p-4 animate-in fade-in duration-150">
+          <div className="bg-surface-container-lowest rounded-2xl w-full max-w-md p-5 shadow-2xl border border-outline-variant">
+            <div className="flex justify-between items-center mb-3">
+              <h3 className="text-title-md font-bold text-emerald-700 flex items-center gap-2">
+                <Coins size={20} /> Añadir Diferencia / Abono
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowCustomItemModal(false)}
+                className="text-on-surface-variant hover:bg-surface-variant p-1 rounded-full transition-colors"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <p className="text-xs text-on-surface-variant mb-4">
+              Agrega una diferencia de cambio, abono sin apartar producto específico o cualquier concepto libre directamente al ticket actual.
+            </p>
+
+            {/* Accesos rápidos de concepto */}
+            <div className="mb-4">
+              <label className="block text-[11px] font-bold text-on-surface-variant uppercase mb-1.5">
+                Accesos Rápidos:
+              </label>
+              <div className="flex flex-wrap gap-1.5">
+                {['Diferencia', 'Abono sin apartado', 'Diferencia de cambio', 'Anticipo'].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setCustomItemName(preset)}
+                    className={`px-2.5 py-1.5 rounded-lg text-xs font-bold border transition-all ${
+                      customItemName === preset
+                        ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
+                        : 'bg-surface border-outline-variant text-on-surface hover:border-emerald-500 hover:text-emerald-700'
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <form onSubmit={handleAddCustomItem} className="space-y-4">
+              <div>
+                <label className="block text-xs font-bold text-on-surface-variant uppercase mb-1">
+                  Concepto / Consigna *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={customItemName}
+                  onChange={(e) => setCustomItemName(e.target.value)}
+                  placeholder="Ej. Diferencia, Abono cliente, etc."
+                  className="w-full bg-surface border border-outline-variant focus:border-emerald-600 rounded-xl h-11 px-3 text-body-sm font-semibold text-on-surface outline-none focus:ring-2 focus:ring-emerald-500/20"
+                />
+              </div>
+
+              <div className="grid grid-cols-3 gap-3">
+                <div className="col-span-2">
+                  <label className="block text-xs font-bold text-on-surface-variant uppercase mb-1">
+                    Monto ($) *
+                  </label>
+                  <div className="relative flex items-center">
+                    <span className="absolute left-3.5 text-lg font-bold text-emerald-700">$</span>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0.01"
+                      required
+                      autoFocus
+                      value={customItemPrice}
+                      onChange={(e) => setCustomItemPrice(e.target.value)}
+                      placeholder="0.00"
+                      className="w-full bg-surface border-2 border-emerald-600 rounded-xl h-12 pl-9 pr-3 text-on-surface font-mono font-bold text-xl outline-none focus:ring-2 focus:ring-emerald-500/20"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-on-surface-variant uppercase mb-1">
+                    Cant.
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    step="1"
+                    value={customItemQty}
+                    onChange={(e) => setCustomItemQty(e.target.value)}
+                    className="w-full bg-surface border border-outline-variant focus:border-emerald-600 rounded-xl h-12 px-3 text-center font-mono font-bold text-lg text-on-surface outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="flex gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowCustomItemModal(false)}
+                  className="flex-1 py-2.5 rounded-xl border border-outline-variant text-on-surface hover:bg-surface-variant text-body-sm font-semibold transition-colors"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  className="flex-1 py-2.5 rounded-xl bg-emerald-600 text-white hover:bg-emerald-700 text-body-sm font-bold shadow-md transition-colors flex items-center justify-center gap-1.5"
+                >
+                  <Plus size={16} /> Añadir al Ticket
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Rápido para Registrar Nuevo Producto sin salir de Ventas */}
+      {showQuickProductModal && (
+        <ProductModal
+          onClose={() => setShowQuickProductModal(false)}
+          defaultBranchId={sessionUser.branch_id || ''}
+          showAddToCartOption={true}
+          onSuccess={async (createdProduct, shouldAddToCart) => {
+            await fetchProducts();
+            if (shouldAddToCart && createdProduct) {
+              if (Number(createdProduct.stock) > 0) {
+                addToCart(createdProduct);
+              } else {
+                alert('El producto se guardó con stock 0, por lo que no se añadió automáticamente al ticket.');
+              }
+            }
+          }}
+        />
       )}
     </main>
   );

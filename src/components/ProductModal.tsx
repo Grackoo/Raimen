@@ -4,24 +4,27 @@ import { supabase } from '../lib/supabase';
 
 interface ProductModalProps {
   onClose: () => void;
-  onSuccess?: () => void;
+  onSuccess?: (createdProduct?: any, addToCart?: boolean) => void;
   productToEdit?: any;
+  defaultBranchId?: string;
+  showAddToCartOption?: boolean;
 }
 
-export function ProductModal({ onClose, onSuccess, productToEdit }: ProductModalProps) {
+export function ProductModal({ onClose, onSuccess, productToEdit, defaultBranchId, showAddToCartOption = false }: ProductModalProps) {
   const [adding, setAdding] = useState(false);
   const [preview, setPreview] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [imageFile, setImageFile] = useState<File | Blob | null>(null);
+  const [addToCartAfterSave, setAddToCartAfterSave] = useState(showAddToCartOption);
 
   const [formData, setFormData] = useState({
     name: productToEdit?.name || '',
     sku: productToEdit?.sku || '',
     price: productToEdit?.price?.toString() || '',
-    cost: productToEdit?.cost?.toString() || '',
-    stock: productToEdit?.stock?.toString() || '',
+    cost: productToEdit?.cost?.toString() || (showAddToCartOption ? '0' : ''),
+    stock: productToEdit?.stock?.toString() || (showAddToCartOption ? '1' : ''),
     category: productToEdit?.category || '',
-    branch_id: productToEdit?.branch_id || '',
+    branch_id: productToEdit?.branch_id || defaultBranchId || '',
     created_at: ''
   });
 
@@ -59,6 +62,9 @@ export function ProductModal({ onClose, onSuccess, productToEdit }: ProductModal
 
       if (branchRes.data) {
         setBranches(branchRes.data);
+        if (!productToEdit?.branch_id && !defaultBranchId && branchRes.data.length > 0) {
+          setFormData(prev => prev.branch_id ? prev : { ...prev, branch_id: branchRes.data[0].id });
+        }
       }
     }
     fetchCategoriesAndBranches();
@@ -163,21 +169,30 @@ export function ProductModal({ onClose, onSuccess, productToEdit }: ProductModal
         (productData as any).created_at = new Date(formData.created_at).toISOString();
       }
 
+      let savedProduct: any = null;
       if (productToEdit) {
-        const { error } = await supabase.from('products').update(productData).eq('id', productToEdit.id);
+        const { data, error } = await supabase.from('products').update(productData).eq('id', productToEdit.id).select().single();
         if (error) throw error;
+        savedProduct = data;
         alert('Producto actualizado con éxito');
       } else {
-        const { error } = await supabase.from('products').insert([productData]);
+        const { data, error } = await supabase.from('products').insert([productData]).select().single();
         if (error) throw error;
-        alert('Producto agregado con éxito');
+        savedProduct = data;
+        if (!showAddToCartOption) {
+          alert('Producto agregado con éxito');
+        }
       }
       
-      if (onSuccess) onSuccess();
+      if (onSuccess) onSuccess(savedProduct, !productToEdit && showAddToCartOption && addToCartAfterSave);
       onClose();
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
-      alert('Error agregando el producto');
+      if (err?.code === '23505' || err?.message?.toLowerCase().includes('duplicate')) {
+        alert('Ya existe un producto con ese SKU. Por favor modifica el campo SKU e intenta de nuevo.');
+      } else {
+        alert('Error agregando el producto');
+      }
     } finally {
       setAdding(false);
     }
@@ -271,7 +286,7 @@ export function ProductModal({ onClose, onSuccess, productToEdit }: ProductModal
           <div className="grid grid-cols-2 gap-4">
             <div>
               <label className="text-label-caps text-on-surface-variant mb-1 block">Costo ($)</label>
-              <input required value={formData.cost} onChange={e => setFormData({...formData, cost: e.target.value})} type="number" step="0.01" min="0" className="w-full bg-surface border border-outline-variant rounded-lg h-10 px-3 text-body-sm focus:ring-2 focus:ring-primary outline-none text-data-mono" placeholder="0.00" />
+              <input value={formData.cost} onChange={e => setFormData({...formData, cost: e.target.value})} type="number" step="0.01" min="0" className="w-full bg-surface border border-outline-variant rounded-lg h-10 px-3 text-body-sm focus:ring-2 focus:ring-primary outline-none text-data-mono" placeholder="0.00" />
             </div>
             <div>
               <label className="text-label-caps text-on-surface-variant mb-1 block">Precio de Venta ($)</label>
@@ -282,6 +297,20 @@ export function ProductModal({ onClose, onSuccess, productToEdit }: ProductModal
               <input required value={formData.stock} onChange={e => setFormData({...formData, stock: e.target.value})} type="number" min="0" className="w-full bg-surface border border-outline-variant rounded-lg h-10 px-3 text-body-sm focus:ring-2 focus:ring-primary outline-none text-data-mono" placeholder="0" />
             </div>
           </div>
+          
+          {showAddToCartOption && !productToEdit && (
+            <label className="flex items-center gap-2.5 p-3 rounded-xl bg-primary/10 border border-primary/25 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={addToCartAfterSave}
+                onChange={(e) => setAddToCartAfterSave(e.target.checked)}
+                className="w-4 h-4 accent-primary rounded cursor-pointer"
+              />
+              <span className="text-body-sm font-semibold text-primary">
+                Añadir automáticamente al ticket actual al guardar
+              </span>
+            </label>
+          )}
           
           <div className="flex justify-end gap-3 mt-4 pt-4 border-t border-outline-variant shrink-0">
             <button type="button" onClick={onClose} className="px-4 py-2 text-on-surface-variant font-bold hover:bg-surface-variant rounded-lg transition-colors">Cancelar</button>

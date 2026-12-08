@@ -129,12 +129,17 @@ export function OrdersView() {
       const { data, error } = await supabase.from('sale_items').select('*').eq('sale_id', sale.id);
       if (error) throw error;
 
+      const customNamesMap: Record<string, string> = (() => {
+        try { return JSON.parse(localStorage.getItem('raimen_custom_sale_items_v1') || '{}'); } catch { return {}; }
+      })();
+
       const items = (data || []).map(item => {
         const product = products.find(p => p.id === item.product_id);
+        const customLabel = item.custom_name || customNamesMap[item.id] || (!item.product_id ? 'Diferencia / Abono' : 'Producto');
         return {
           id: item.id,
           product_id: item.product_id,
-          name: product ? product.name : 'Producto',
+          name: product ? product.name : customLabel,
           quantity: item.quantity,
           price_at_time: item.price_at_time
         };
@@ -237,9 +242,13 @@ export function OrdersView() {
       const { data, error } = await supabase.from('sale_items').select('*').eq('sale_id', sale.id);
       if (error) throw error;
       
+      const customNamesMap: Record<string, string> = (() => {
+        try { return JSON.parse(localStorage.getItem('raimen_custom_sale_items_v1') || '{}'); } catch { return {}; }
+      })();
+
       const items = (data || []).map(item => {
         const product = products.find(p => p.id === item.product_id);
-        const fallbackName = !item.product_id ? 'Abono / Liquidación de Apartado' : 'Producto';
+        const fallbackName = item.custom_name || customNamesMap[item.id] || (!item.product_id ? 'Abono / Diferencia' : 'Producto');
         return {
           id: item.id,
           product_id: item.product_id,
@@ -341,14 +350,18 @@ export function OrdersView() {
     const otherPct = totalAmount > 0 ? ((otherAmount / safeTotal) * 100).toFixed(1) : '0.0';
 
     // Aggregate Top Products
+    const customNamesMap: Record<string, string> = (() => {
+      try { return JSON.parse(localStorage.getItem('raimen_custom_sale_items_v1') || '{}'); } catch { return {}; }
+    })();
     const itemMap: { [productId: string]: { sku: string; name: string; qty: number; subtotal: number } } = {};
     saleItems.forEach(item => {
       const prod = products.find(p => p.id === item.product_id);
-      const sku = prod?.sku || 'SKU-DESC';
-      const name = prod?.name || item.name || 'Artículo Desconocido';
+      const customLabel = item.custom_name || customNamesMap[item.id];
+      const sku = prod?.sku || (!item.product_id ? 'CONCEPTO' : 'SKU-DESC');
+      const name = prod?.name || customLabel || item.name || (!item.product_id ? 'Diferencia / Abono' : 'Artículo Desconocido');
       const q = Number(item.quantity) || 1;
       const price = Number(item.price_at_time) || 0;
-      const pId = item.product_id || item.id || Math.random().toString();
+      const pId = item.product_id || `custom:${name}`;
       
       if (!itemMap[pId]) {
         itemMap[pId] = { sku, name, qty: 0, subtotal: 0 };
