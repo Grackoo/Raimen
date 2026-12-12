@@ -75,6 +75,7 @@ export function POSView() {
   const [completedLayaway, setCompletedLayaway] = useState<any>(null);
   const [printingRawBT, setPrintingRawBT] = useState(false);
 
+  const [promoDiscountEnabled, setPromoDiscountEnabled] = useState(false);
   const [manualDiscountEnabled, setManualDiscountEnabled] = useState(false);
   const [manualDiscountType, setManualDiscountType] = useState<'percent' | 'fixed'>('percent');
   const [manualDiscountValue, setManualDiscountValue] = useState<number>(10);
@@ -446,9 +447,9 @@ export function POSView() {
   const regularItemsCount = cart.filter(i => !i.isCustom).reduce((acc, item) => acc + item.qty, 0);
   const regularSum = cart.filter(i => !i.isCustom).reduce((acc, item) => acc + (item.price * item.qty), 0);
   
-  // Auto discount: 3+ regular products and sum > 350 -> 5% (excludes custom conceptos like Diferencia/Abono)
-  const autoDiscountEligible = regularItemsCount >= 3 && regularSum > 350;
-  const autoDiscountAmount = autoDiscountEligible ? regularSum * 0.05 : 0;
+  // Descuento 5% ahora se activa manualmente mediante casilla (ya no automático)
+  const promoRuleHint = regularItemsCount >= 3 && regularSum > 350;
+  const promoDiscountAmount = promoDiscountEnabled ? sumProducts * 0.05 : 0;
 
   // Manual discount calculation
   let manualDiscountAmount = 0;
@@ -460,8 +461,10 @@ export function POSView() {
     }
   }
 
-  const hasDiscount = manualDiscountEnabled ? manualDiscountAmount > 0 : autoDiscountEligible;
-  const discountAmount = manualDiscountEnabled ? manualDiscountAmount : autoDiscountAmount;
+  const hasDiscount = manualDiscountEnabled
+    ? manualDiscountAmount > 0
+    : (promoDiscountEnabled && promoDiscountAmount > 0);
+  const discountAmount = manualDiscountEnabled ? manualDiscountAmount : promoDiscountAmount;
   const discountLabel = manualDiscountEnabled 
     ? (manualDiscountType === 'percent' ? `Descuento Cliente (${manualDiscountValue}%)` : `Descuento Cliente ($${manualDiscountValue.toFixed(2)})`)
     : `Descuento (5%)`;
@@ -575,6 +578,7 @@ export function POSView() {
 
       setCart([]);
       localStorage.removeItem(DRAFT_CART_KEY);
+      setPromoDiscountEnabled(false);
       setManualDiscountEnabled(false);
       setTodaySalesTotal(prev => prev + total);
       setTodaySalesCount(prev => prev + 1);
@@ -749,6 +753,7 @@ export function POSView() {
       setShowLayawayModal(false);
       setCart([]);
       localStorage.removeItem(DRAFT_CART_KEY);
+      setPromoDiscountEnabled(false);
       setManualDiscountEnabled(false);
       fetchProducts();
     } catch (err) {
@@ -971,6 +976,7 @@ export function POSView() {
                 onClick={() => {
                   if (confirm('¿Vaciar el ticket actual?')) {
                     setCart([]);
+                    setPromoDiscountEnabled(false);
                     setManualDiscountEnabled(false);
                   }
                 }}
@@ -1057,38 +1063,59 @@ export function POSView() {
         </div>
 
         <div className="p-4 bg-surface rounded-b-xl border-t border-outline-variant">
-          {/* Botón de Descuento */}
-          <div className="mb-3">
-            <button
-              onClick={() => setShowDiscountModal(true)}
-              className={`w-full py-2 px-3 rounded-lg border transition-all flex items-center justify-between text-body-sm font-semibold ${
-                manualDiscountEnabled
-                  ? 'bg-primary-fixed border-primary text-primary'
-                  : hasDiscount
-                    ? 'bg-primary/10 border-primary/30 text-primary'
-                    : 'bg-surface-container-high border-outline-variant hover:bg-surface-variant text-on-surface-variant'
-              }`}
-            >
-              <div className="flex items-center gap-2">
-                <Tag size={18} className={hasDiscount ? "text-primary" : "text-on-surface-variant"} />
+          {/* Control de Descuento Independiente (Casilla 5% + Personalizado) */}
+          <div className="mb-3 flex flex-col gap-2">
+            <div className={`w-full py-2 px-3 rounded-lg border transition-all flex items-center justify-between gap-2 ${
+              promoDiscountEnabled && !manualDiscountEnabled
+                ? 'bg-primary/10 border-primary/40 text-primary'
+                : 'bg-surface-container-high border-outline-variant text-on-surface'
+            }`}>
+              <label className="flex items-center gap-2.5 cursor-pointer select-none flex-1 min-w-0">
+                <input
+                  type="checkbox"
+                  checked={promoDiscountEnabled && !manualDiscountEnabled}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setPromoDiscountEnabled(checked);
+                    if (checked) setManualDiscountEnabled(false);
+                  }}
+                  className="w-4 h-4 accent-primary rounded cursor-pointer shrink-0"
+                />
+                <div className="min-w-0">
+                  <span className="text-body-sm font-semibold block leading-tight">
+                    Activar descuento (5%)
+                  </span>
+                  {promoRuleHint && !promoDiscountEnabled && !manualDiscountEnabled && (
+                    <span className="text-[10px] font-bold text-primary/80 block">
+                      Sugerido: lleva 3+ pzas y &gt; $350
+                    </span>
+                  )}
+                </div>
+              </label>
+              <button
+                type="button"
+                onClick={() => setShowDiscountModal(true)}
+                className={`shrink-0 text-xs px-2.5 py-1 rounded-md border font-bold flex items-center gap-1 transition-colors ${
+                  manualDiscountEnabled
+                    ? 'bg-primary text-on-primary border-primary'
+                    : 'bg-surface border-outline-variant text-on-surface-variant hover:border-primary hover:text-primary'
+                }`}
+                title="Configurar un descuento personalizado (% o monto fijo)"
+              >
+                <Tag size={13} />
                 <span>
                   {manualDiscountEnabled
-                    ? `Descuento Personalizado (${manualDiscountType === 'percent' ? `${manualDiscountValue}%` : `$${manualDiscountValue}`})`
-                    : hasDiscount
-                      ? 'Descuento Automático (5%)'
-                      : 'Aplicar Descuento a Cliente'}
+                    ? (manualDiscountType === 'percent' ? `${manualDiscountValue}%` : `$${manualDiscountValue}`)
+                    : 'Otro % / $'}
                 </span>
-              </div>
-              <span className="text-xs bg-surface px-2 py-0.5 rounded border border-outline-variant font-bold">
-                {hasDiscount ? 'Modificar' : '+ Descuento'}
-              </span>
-            </button>
+              </button>
+            </div>
           </div>
 
           <div className="flex flex-col gap-2 mb-4">
             {hasDiscount && (
-              <div className="bg-primary/10 text-primary p-2 rounded-md text-center text-sm font-bold mb-2 animate-pulse border border-primary/20">
-                ¡{manualDiscountEnabled ? 'Descuento Especial Aplicado' : 'El cliente obtuvo un descuento del 5%'}!
+              <div className="bg-primary/10 text-primary p-2 rounded-md text-center text-sm font-bold mb-2 border border-primary/20">
+                ¡{manualDiscountEnabled ? `Descuento Especial Aplicado (${manualDiscountType === 'percent' ? `${manualDiscountValue}%` : `$${manualDiscountValue.toFixed(2)}`})` : 'Descuento del 5% Activado'}!
               </div>
             )}
             <div className="flex justify-between text-body-sm text-on-surface-variant">
@@ -1335,30 +1362,52 @@ export function POSView() {
             </div>
 
             <p className="text-body-sm text-on-surface-variant mb-4">
-              Puedes elegir entre la regla de descuento automático (5% al llevar 3+ productos y mayor a $350) o establecer un descuento personalizado para este cliente.
+              El descuento está desactivado por defecto. Elige si deseas aplicar un 5% rápido o un descuento personalizado para esta venta.
             </p>
 
             {/* Selector de modo */}
-            <div className="grid grid-cols-2 gap-2 mb-6">
+            <div className="grid grid-cols-3 gap-2 mb-6">
               <button
-                onClick={() => setManualDiscountEnabled(false)}
-                className={`py-3 px-2 rounded-lg border text-sm font-medium transition-all ${
-                  !manualDiscountEnabled
+                type="button"
+                onClick={() => {
+                  setPromoDiscountEnabled(false);
+                  setManualDiscountEnabled(false);
+                }}
+                className={`py-2.5 px-2 rounded-lg border text-xs font-medium transition-all ${
+                  !promoDiscountEnabled && !manualDiscountEnabled
                     ? 'border-primary bg-primary-fixed text-primary font-bold shadow-sm'
                     : 'border-outline-variant bg-surface text-on-surface-variant hover:bg-surface-variant'
                 }`}
               >
-                Automático (5%)
+                Sin descuento
               </button>
               <button
-                onClick={() => setManualDiscountEnabled(true)}
-                className={`py-3 px-2 rounded-lg border text-sm font-medium transition-all ${
+                type="button"
+                onClick={() => {
+                  setPromoDiscountEnabled(true);
+                  setManualDiscountEnabled(false);
+                }}
+                className={`py-2.5 px-2 rounded-lg border text-xs font-medium transition-all ${
+                  promoDiscountEnabled && !manualDiscountEnabled
+                    ? 'border-primary bg-primary-fixed text-primary font-bold shadow-sm'
+                    : 'border-outline-variant bg-surface text-on-surface-variant hover:bg-surface-variant'
+                }`}
+              >
+                Descuento 5%
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPromoDiscountEnabled(false);
+                  setManualDiscountEnabled(true);
+                }}
+                className={`py-2.5 px-2 rounded-lg border text-xs font-medium transition-all ${
                   manualDiscountEnabled
                     ? 'border-primary bg-primary-fixed text-primary font-bold shadow-sm'
                     : 'border-outline-variant bg-surface text-on-surface-variant hover:bg-surface-variant'
                 }`}
               >
-                Cliente Conocido / Manual
+                Personalizado
               </button>
             </div>
 
@@ -1442,15 +1491,18 @@ export function POSView() {
 
             <div className="flex gap-2">
               <button
+                type="button"
                 onClick={() => {
+                  setPromoDiscountEnabled(false);
                   setManualDiscountEnabled(false);
                   setShowDiscountModal(false);
                 }}
                 className="flex-1 py-3 rounded-lg border border-outline-variant text-on-surface hover:bg-surface-variant text-sm font-medium"
               >
-                Restablecer (Auto)
+                Quitar Descuento
               </button>
               <button
+                type="button"
                 onClick={() => setShowDiscountModal(false)}
                 className="flex-1 py-3 rounded-lg bg-primary text-on-primary hover:bg-primary/90 text-sm font-medium shadow"
               >
@@ -1655,30 +1707,50 @@ export function POSView() {
             {/* Totals and Checkout */}
             <div className="p-4 bg-surface border-t border-outline-variant shrink-0">
               <div className="mb-3">
-                <button
-                  onClick={() => setShowDiscountModal(true)}
-                  className={`w-full py-2 px-3 rounded-lg border transition-all flex items-center justify-between text-xs font-semibold ${
-                    manualDiscountEnabled
-                      ? 'bg-primary-fixed border-primary text-primary'
-                      : hasDiscount
-                        ? 'bg-primary/10 border-primary/30 text-primary'
-                        : 'bg-surface-container-high border-outline-variant hover:bg-surface-variant text-on-surface-variant'
-                  }`}
-                >
-                  <div className="flex items-center gap-2">
-                    <Tag size={16} className={hasDiscount ? "text-primary" : "text-on-surface-variant"} />
+                <div className={`w-full py-2 px-3 rounded-lg border transition-all flex items-center justify-between gap-2 ${
+                  promoDiscountEnabled && !manualDiscountEnabled
+                    ? 'bg-primary/10 border-primary/40 text-primary'
+                    : 'bg-surface-container-high border-outline-variant text-on-surface'
+                }`}>
+                  <label className="flex items-center gap-2 cursor-pointer select-none flex-1 min-w-0">
+                    <input
+                      type="checkbox"
+                      checked={promoDiscountEnabled && !manualDiscountEnabled}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setPromoDiscountEnabled(checked);
+                        if (checked) setManualDiscountEnabled(false);
+                      }}
+                      className="w-4 h-4 accent-primary rounded cursor-pointer shrink-0"
+                    />
+                    <div className="min-w-0">
+                      <span className="text-xs font-semibold block leading-tight">
+                        Activar descuento (5%)
+                      </span>
+                      {promoRuleHint && !promoDiscountEnabled && !manualDiscountEnabled && (
+                        <span className="text-[10px] font-bold text-primary/80 block">
+                          Sugerido: 3+ pzas y &gt; $350
+                        </span>
+                      )}
+                    </div>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setShowDiscountModal(true)}
+                    className={`shrink-0 text-[10px] px-2 py-1 rounded border font-bold flex items-center gap-1 transition-colors ${
+                      manualDiscountEnabled
+                        ? 'bg-primary text-on-primary border-primary'
+                        : 'bg-surface border-outline-variant text-on-surface-variant'
+                    }`}
+                  >
+                    <Tag size={12} />
                     <span>
                       {manualDiscountEnabled
-                        ? `Descuento Personalizado (${manualDiscountType === 'percent' ? `${manualDiscountValue}%` : `$${manualDiscountValue}`})`
-                        : hasDiscount
-                          ? 'Descuento Automático (5%)'
-                          : 'Aplicar Descuento'}
+                        ? (manualDiscountType === 'percent' ? `${manualDiscountValue}%` : `$${manualDiscountValue}`)
+                        : 'Otro % / $'}
                     </span>
-                  </div>
-                  <span className="text-[10px] bg-surface px-2 py-0.5 rounded border border-outline-variant font-bold">
-                    {hasDiscount ? 'Modificar' : '+ Descuento'}
-                  </span>
-                </button>
+                  </button>
+                </div>
               </div>
 
               <div className="flex flex-col gap-1 mb-3">
