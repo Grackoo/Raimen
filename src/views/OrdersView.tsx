@@ -1,6 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { supabase } from '../lib/supabase';
-import { ShoppingCart, ExternalLink, Box, Truck, User, Receipt, X, Loader2, RefreshCw, Trash2, Edit3, DollarSign, Calendar, Clock, FileText } from 'lucide-react';
+import { ShoppingCart, ExternalLink, Box, Truck, User, Receipt, X, Loader2, RefreshCw, Trash2, Edit3, DollarSign, Calendar, Clock, FileText, Package, Search, List, Layers, ShoppingBag, Coins } from 'lucide-react';
 import { ExchangeModal } from '../components/ExchangeModal';
 import { AdminOverrideModal } from '../components/AdminOverrideModal';
 import html2canvas from 'html2canvas';
@@ -17,6 +17,7 @@ interface Sale {
 
 export function OrdersView() {
   const [sales, setSales] = useState<Sale[]>([]);
+  const [periodSaleItems, setPeriodSaleItems] = useState<any[]>([]);
   const [products, setProducts] = useState<any[]>([]);
   const [customers, setCustomers] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -25,6 +26,12 @@ export function OrdersView() {
   const [isExchangeOpen, setIsExchangeOpen] = useState(false);
   const [adminAction, setAdminAction] = useState<{action: string, payload?: any} | null>(null);
   const [printingRawBT, setPrintingRawBT] = useState(false);
+
+  // Vista y filtros de temporalidad / productos vendidos
+  const [activeTab, setActiveTab] = useState<'tickets' | 'products'>('tickets');
+  const [datePreset, setDatePreset] = useState<'today' | 'yesterday' | 'specific' | 'week' | 'month' | 'custom'>('week');
+  const [productsViewMode, setProductsViewMode] = useState<'grouped' | 'chronological'>('grouped');
+  const [productSearch, setProductSearch] = useState('');
 
   // Edit sale states
   const [editingSale, setEditingSale] = useState<any | null>(null);
@@ -50,6 +57,36 @@ export function OrdersView() {
   const [endDate, setEndDate] = useState(() => {
     return getLocalDateString(new Date());
   });
+
+  const applyDatePreset = (preset: 'today' | 'yesterday' | 'specific' | 'week' | 'month' | 'custom') => {
+    setDatePreset(preset);
+    const now = new Date();
+    if (preset === 'today') {
+      const todayStr = getLocalDateString(now);
+      setStartDate(todayStr);
+      setEndDate(todayStr);
+    } else if (preset === 'yesterday') {
+      const yest = new Date(now);
+      yest.setDate(yest.getDate() - 1);
+      const yestStr = getLocalDateString(yest);
+      setStartDate(yestStr);
+      setEndDate(yestStr);
+    } else if (preset === 'specific') {
+      const target = startDate === endDate ? startDate : getLocalDateString(now);
+      setStartDate(target);
+      setEndDate(target);
+    } else if (preset === 'week') {
+      const w = new Date(now);
+      w.setDate(w.getDate() - 7);
+      setStartDate(getLocalDateString(w));
+      setEndDate(getLocalDateString(now));
+    } else if (preset === 'month') {
+      const m = new Date(now);
+      m.setMonth(m.getMonth() - 1);
+      setStartDate(getLocalDateString(m));
+      setEndDate(getLocalDateString(now));
+    }
+  };
 
   const formatISOForLocalDatetime = (isoStr?: string) => {
     if (!isoStr) return '';
@@ -80,9 +117,29 @@ export function OrdersView() {
       if (salesRes.error) throw salesRes.error;
       if (productsRes.error) throw productsRes.error;
       
-      setSales(salesRes.data || []);
+      const fetchedSales = salesRes.data || [];
+      setSales(fetchedSales);
       setProducts(productsRes.data || []);
       setCustomers(custRes.data || []);
+
+      // Cargar ítems de las ventas del periodo para el desglose de Productos Vendidos
+      if (fetchedSales.length > 0) {
+        const saleIds = fetchedSales.map(item => item.id);
+        const allItems: any[] = [];
+        const chunkSize = 100;
+        for (let i = 0; i < saleIds.length; i += chunkSize) {
+          const chunk = saleIds.slice(i, i + chunkSize);
+          const { data: itemsChunk, error: itemsErr } = await supabase
+            .from('sale_items')
+            .select('*')
+            .in('sale_id', chunk);
+          if (itemsErr) console.warn('Error fetching sale items chunk:', itemsErr);
+          if (itemsChunk) allItems.push(...itemsChunk);
+        }
+        setPeriodSaleItems(allItems);
+      } else {
+        setPeriodSaleItems([]);
+      }
     } catch (err) {
       console.error('Error fetching data:', err);
     } finally {
@@ -114,6 +171,7 @@ export function OrdersView() {
       if (error) throw error;
       
       setSales(sales.filter(s => s.id !== saleId));
+      setPeriodSaleItems(prev => prev.filter(it => it.sale_id !== saleId));
       setAdminAction(null);
     } catch (err) {
       console.error('Error deleting sale:', err);
@@ -291,14 +349,180 @@ export function OrdersView() {
     }
   };
 
+  // Desglose completo de productos vendidos en el periodo seleccionado
+  const soldProductEntries = useMemo(() => {
+    const customNamesMap: Record<string, string> = (() => {
+      try { return JSON.parse(localStorage.getItem('raimen_custom_sale_items_v1') || '{}'); } catch { return {}; }
+    })();
+    const saleMap = new Map<string, Sale>();
+    sales.forEach(s => saleMap.set(s.id, s));
+
+    const prodMap = new Map<string, any>();
+    products.forEach(p => prodMap.set(p.id, p));
+
+    return periodSaleItems
+      .map(item => {
+        const sale = saleMap.get(item.sale_id);
+        if (!sale) return null;
+        const prod = item.product_id ? prodMap.get(item.product_id) : null;
+        const customLabel = item.custom_name || customNamesMap[item.id];
+        const isCustom = !item.product_id;
+        const name = prod?.name || customLabel || (isCustom ? 'Diferencia / Abono' : 'Producto');
+        const sku = prod?.sku || (isCustom ? 'CONCEPTO' : 'SIN-SKU');
+        const category = prod?.category || (isCustom ? 'Concepto / Abono' : 'General');
+        const image = prod?.image || '';
+        const qty = Number(item.quantity) || 0;
+        const unitPrice = Number(item.price_at_time) || 0;
+        return {
+          id: item.id,
+          saleId: sale.id,
+          sale,
+          createdAt: sale.created_at,
+          paymentMethod: sale.payment_method || 'Efectivo',
+          productId: item.product_id || null,
+          isCustom,
+          name,
+          sku,
+          category,
+          image,
+          qty,
+          unitPrice,
+          subtotal: qty * unitPrice
+        };
+      })
+      .filter((e): e is NonNullable<typeof e> => e !== null)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  }, [periodSaleItems, sales, products]);
+
+  const filteredSoldEntries = useMemo(() => {
+    const q = productSearch.trim().toLowerCase();
+    if (!q) return soldProductEntries;
+    return soldProductEntries.filter(e =>
+      e.name.toLowerCase().includes(q) ||
+      e.sku.toLowerCase().includes(q) ||
+      e.category.toLowerCase().includes(q) ||
+      e.saleId.toLowerCase().includes(q)
+    );
+  }, [soldProductEntries, productSearch]);
+
+  const groupedSoldProducts = useMemo(() => {
+    const map = new Map<string, {
+      key: string;
+      productId: string | null;
+      isCustom: boolean;
+      name: string;
+      sku: string;
+      category: string;
+      image: string;
+      totalQty: number;
+      totalAmount: number;
+      minPrice: number;
+      maxPrice: number;
+      ticketIds: Set<string>;
+      occurrences: typeof soldProductEntries;
+    }>();
+
+    filteredSoldEntries.forEach(entry => {
+      const key = entry.productId ? `prod:${entry.productId}` : `custom:${entry.name.toLowerCase()}`;
+      const existing = map.get(key);
+      if (!existing) {
+        map.set(key, {
+          key,
+          productId: entry.productId,
+          isCustom: entry.isCustom,
+          name: entry.name,
+          sku: entry.sku,
+          category: entry.category,
+          image: entry.image,
+          totalQty: entry.qty,
+          totalAmount: entry.subtotal,
+          minPrice: entry.unitPrice,
+          maxPrice: entry.unitPrice,
+          ticketIds: new Set([entry.saleId]),
+          occurrences: [entry]
+        });
+      } else {
+        existing.totalQty += entry.qty;
+        existing.totalAmount += entry.subtotal;
+        existing.minPrice = Math.min(existing.minPrice, entry.unitPrice);
+        existing.maxPrice = Math.max(existing.maxPrice, entry.unitPrice);
+        existing.ticketIds.add(entry.saleId);
+        existing.occurrences.push(entry);
+      }
+    });
+
+    return Array.from(map.values()).sort((a, b) => b.totalQty - a.totalQty || b.totalAmount - a.totalAmount);
+  }, [filteredSoldEntries]);
+
+  const totalSoldUnits = useMemo(
+    () => soldProductEntries.reduce((acc, e) => acc + e.qty, 0),
+    [soldProductEntries]
+  );
+
+  const filteredSoldUnits = useMemo(
+    () => filteredSoldEntries.reduce((acc, e) => acc + e.qty, 0),
+    [filteredSoldEntries]
+  );
+
+  const filteredSoldRevenue = useMemo(
+    () => filteredSoldEntries.reduce((acc, e) => acc + e.subtotal, 0),
+    [filteredSoldEntries]
+  );
+
   const exportToCSV = () => {
+    const escapeCsv = (val: any) => `"${String(val ?? '').replace(/"/g, '""')}"`;
+
+    if (activeTab === 'products') {
+      if (filteredSoldEntries.length === 0) return;
+      let headers: string[];
+      let rows: any[][];
+      let fileName: string;
+
+      if (productsViewMode === 'grouped') {
+        headers = ['Producto', 'SKU', 'Categoría', 'Cantidad Vendida', 'Tickets', 'Precio Unitario', 'Importe Total'];
+        rows = groupedSoldProducts.map(g => [
+          escapeCsv(g.name),
+          escapeCsv(g.sku),
+          escapeCsv(g.category),
+          g.totalQty,
+          g.ticketIds.size,
+          g.minPrice === g.maxPrice ? g.minPrice.toFixed(2) : `${g.minPrice.toFixed(2)} - ${g.maxPrice.toFixed(2)}`,
+          g.totalAmount.toFixed(2)
+        ]);
+        fileName = `productos_vendidos_resumen_${startDate}_al_${endDate}.csv`;
+      } else {
+        headers = ['Fecha y Hora', 'Ticket', 'Producto', 'SKU', 'Cantidad', 'Precio Unitario', 'Importe', 'Pago'];
+        rows = filteredSoldEntries.map(e => [
+          escapeCsv(new Date(e.createdAt).toLocaleString('es-MX')),
+          escapeCsv(e.saleId.substring(0, 8).toUpperCase()),
+          escapeCsv(e.name),
+          escapeCsv(e.sku),
+          e.qty,
+          e.unitPrice.toFixed(2),
+          e.subtotal.toFixed(2),
+          escapeCsv(e.paymentMethod)
+        ]);
+        fileName = `productos_vendidos_detalle_${startDate}_al_${endDate}.csv`;
+      }
+
+      const csvContent = "data:text/csv;charset=utf-8,"
+        + [headers.join(","), ...rows.map(r => r.join(","))].join("\n");
+      const link = document.createElement("a");
+      link.setAttribute("href", encodeURI(csvContent));
+      link.setAttribute("download", fileName);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      return;
+    }
+
     if (sales.length === 0) return;
     const headers = ['ID Venta', 'Fecha', 'Tipo', 'Pago', 'Total'];
     const rows = sales.map(s => [
       s.id,
-      new Date(s.created_at).toLocaleString('es-MX'),
+      escapeCsv(new Date(s.created_at).toLocaleString('es-MX')),
       'Local',
-      s.payment_method,
+      escapeCsv(s.payment_method),
       s.total.toFixed(2)
     ]);
     
@@ -1189,54 +1413,153 @@ export function OrdersView() {
   return (
     <main className="flex-1 overflow-y-auto p-4 md:p-8 pb-24 md:pb-8 bg-background">
       <div className="max-w-7xl mx-auto space-y-6">
-        <div className="flex justify-between items-end mb-6">
+        <div className="flex flex-col lg:flex-row lg:justify-between lg:items-end gap-4 mb-2">
           <div>
             <h2 className="text-headline-lg text-on-surface">Historial de Ventas</h2>
-            <p className="text-body-sm text-on-surface-variant mt-1">Registro de todas las transacciones locales y en línea</p>
+            <p className="text-body-sm text-on-surface-variant mt-1">
+              Consulta tus tickets o revisa el listado completo de productos vendidos por fecha o periodo
+            </p>
           </div>
-          <div className="flex flex-col sm:flex-row gap-4 items-end">
-            <div className="flex gap-2">
-              <div className="flex flex-col gap-1">
-                <label className="text-label-caps text-on-surface-variant">Desde</label>
-                <input 
-                  type="date" 
-                  value={startDate}
-                  onChange={(e) => setStartDate(e.target.value)}
-                  className="bg-surface border border-outline-variant rounded-lg px-3 py-2 outline-none focus:border-primary text-body-sm"
-                />
-              </div>
-              <div className="flex flex-col gap-1">
-                <label className="text-label-caps text-on-surface-variant">Hasta</label>
-                <input 
-                  type="date" 
-                  value={endDate}
-                  onChange={(e) => setEndDate(e.target.value)}
-                  className="bg-surface border border-outline-variant rounded-lg px-3 py-2 outline-none focus:border-primary text-body-sm"
-                />
-              </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button 
+              onClick={handleViewSalesReportPDF}
+              disabled={generatingReport || loading}
+              className="h-[42px] px-4 bg-secondary-container text-on-secondary-container hover:bg-secondary hover:text-on-secondary rounded-lg text-body-sm flex items-center gap-2 transition-colors shadow-sm font-semibold disabled:opacity-50"
+              title="Ver e imprimir Reporte Ejecutivo de Ventas en PDF"
+            >
+              {generatingReport ? <Loader2 size={18} className="animate-spin" /> : <FileText size={18} />} 
+              {generatingReport ? 'Generando Reporte...' : 'Ver Reporte PDF'}
+            </button>
+            <button onClick={exportToCSV} className="h-[42px] px-4 bg-primary text-on-primary rounded-lg text-body-sm flex items-center gap-2 hover:opacity-90 transition-opacity shadow-sm font-semibold">
+              <ExternalLink size={18} /> {activeTab === 'products' ? 'Exportar Productos CSV' : 'Exportar CSV'}
+            </button>
+          </div>
+        </div>
+
+        {/* Barra de Filtros de Temporalidad (Fecha específica, 1 mes, personalizada, etc.) */}
+        <div className="bg-surface-container-lowest border border-outline-variant rounded-xl p-4 shadow-sm flex flex-col gap-3">
+          <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-bold uppercase text-on-surface-variant mr-1 flex items-center gap-1">
+                <Calendar size={14} className="text-primary" /> Periodo:
+              </span>
+              {[
+                { id: 'today', label: 'Hoy' },
+                { id: 'yesterday', label: 'Ayer' },
+                { id: 'specific', label: 'Fecha específica' },
+                { id: 'week', label: 'Últimos 7 días' },
+                { id: 'month', label: '1 Mes' },
+                { id: 'custom', label: 'Personalizada' }
+              ].map(p => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => applyDatePreset(p.id as any)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all border ${
+                    datePreset === p.id
+                      ? 'bg-primary text-on-primary border-primary shadow-xs'
+                      : 'bg-surface border-outline-variant text-on-surface-variant hover:border-primary hover:text-primary'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
             </div>
-            <div className="flex items-center gap-2">
-              <button 
-                onClick={handleViewSalesReportPDF}
-                disabled={generatingReport || loading}
-                className="h-[42px] px-4 bg-secondary-container text-on-secondary-container hover:bg-secondary hover:text-on-secondary rounded-lg text-title-md flex items-center gap-2 transition-colors shadow-sm font-semibold disabled:opacity-50"
-                title="Ver e imprimir Reporte Ejecutivo de Ventas en PDF"
+
+            <div className="flex flex-wrap items-center gap-2">
+              {datePreset === 'specific' || datePreset === 'today' || datePreset === 'yesterday' ? (
+                <div className="flex items-center gap-2">
+                  <label className="text-label-caps text-on-surface-variant text-[11px] font-bold">Fecha:</label>
+                  <input
+                    type="date"
+                    value={startDate}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (!val) return;
+                      setDatePreset('specific');
+                      setStartDate(val);
+                      setEndDate(val);
+                    }}
+                    className="bg-surface border border-outline-variant rounded-lg px-3 py-1.5 outline-none focus:border-primary text-body-sm font-medium"
+                  />
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <label className="text-label-caps text-on-surface-variant text-[11px] font-bold">Desde:</label>
+                    <input
+                      type="date"
+                      value={startDate}
+                      onChange={(e) => {
+                        setDatePreset('custom');
+                        setStartDate(e.target.value);
+                      }}
+                      className="bg-surface border border-outline-variant rounded-lg px-3 py-1.5 outline-none focus:border-primary text-body-sm font-medium"
+                    />
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <label className="text-label-caps text-on-surface-variant text-[11px] font-bold">Hasta:</label>
+                    <input
+                      type="date"
+                      value={endDate}
+                      onChange={(e) => {
+                        setDatePreset('custom');
+                        setEndDate(e.target.value);
+                      }}
+                      className="bg-surface border border-outline-variant rounded-lg px-3 py-1.5 outline-none focus:border-primary text-body-sm font-medium"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Selector de Vista: Tickets vs Productos Vendidos */}
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-outline-variant/60">
+            <div className="inline-flex bg-surface-container p-1 rounded-xl border border-outline-variant">
+              <button
+                type="button"
+                onClick={() => setActiveTab('tickets')}
+                className={`px-4 py-2 rounded-lg text-xs sm:text-sm font-bold flex items-center gap-2 transition-all ${
+                  activeTab === 'tickets'
+                    ? 'bg-primary text-on-primary shadow-sm'
+                    : 'text-on-surface-variant hover:text-on-surface'
+                }`}
               >
-                {generatingReport ? <Loader2 size={18} className="animate-spin" /> : <FileText size={18} />} 
-                {generatingReport ? 'Generando Reporte...' : 'Ver Reporte PDF'}
+                <Receipt size={16} />
+                <span>Tickets de Venta</span>
+                <span className={`px-1.5 py-0.5 rounded-full text-[11px] ${activeTab === 'tickets' ? 'bg-white/20 text-on-primary' : 'bg-surface-variant text-on-surface-variant'}`}>
+                  {sales.length}
+                </span>
               </button>
-              <button onClick={exportToCSV} className="h-[42px] px-4 bg-primary text-on-primary rounded-lg text-title-md flex items-center gap-2 hover:opacity-90 transition-opacity shadow-sm font-semibold">
-                <ExternalLink size={18} /> Exportar CSV
+              <button
+                type="button"
+                onClick={() => setActiveTab('products')}
+                className={`px-4 py-2 rounded-lg text-xs sm:text-sm font-bold flex items-center gap-2 transition-all ${
+                  activeTab === 'products'
+                    ? 'bg-primary text-on-primary shadow-sm'
+                    : 'text-on-surface-variant hover:text-on-surface'
+                }`}
+              >
+                <Package size={16} />
+                <span>Productos Vendidos</span>
+                <span className={`px-1.5 py-0.5 rounded-full text-[11px] ${activeTab === 'products' ? 'bg-white/20 text-on-primary' : 'bg-surface-variant text-on-surface-variant'}`}>
+                  {totalSoldUnits} pzas
+                </span>
               </button>
+            </div>
+
+            <div className="text-xs text-on-surface-variant font-medium">
+              Mostrando: <strong className="text-on-surface">{startDate === endDate ? startDate : `${startDate} al ${endDate}`}</strong>
             </div>
           </div>
         </div>
 
         {loading ? (
-          <div className="flex justify-center items-center h-64 text-on-surface-variant">
-            Cargando ventas...
+          <div className="flex justify-center items-center h-64 text-on-surface-variant gap-2">
+            <Loader2 size={20} className="animate-spin" /> Cargando ventas y productos...
           </div>
-        ) : (
+        ) : activeTab === 'tickets' ? (
           <div className="bg-surface-container-lowest border border-outline-variant rounded-xl shadow-sm overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse whitespace-nowrap min-w-[800px]">
@@ -1298,13 +1621,260 @@ export function OrdersView() {
                   {sales.length === 0 && (
                     <tr>
                       <td colSpan={6} className="p-8 text-center text-on-surface-variant">
-                        No hay ventas registradas aún.
+                        No hay ventas registradas en este periodo.
                       </td>
                     </tr>
                   )}
                 </tbody>
               </table>
             </div>
+          </div>
+        ) : (
+          /* Vista de Productos Vendidos */
+          <div className="space-y-4">
+            {/* Resumen rápido del periodo */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="bg-surface-container-lowest border border-outline-variant rounded-xl p-4 shadow-xs">
+                <p className="text-[11px] font-bold uppercase text-on-surface-variant">Piezas Vendidas</p>
+                <p className="text-2xl font-extrabold text-primary text-data-mono mt-1">{filteredSoldUnits}</p>
+              </div>
+              <div className="bg-surface-container-lowest border border-outline-variant rounded-xl p-4 shadow-xs">
+                <p className="text-[11px] font-bold uppercase text-on-surface-variant">Productos Distintos</p>
+                <p className="text-2xl font-extrabold text-on-surface text-data-mono mt-1">{groupedSoldProducts.length}</p>
+              </div>
+              <div className="bg-surface-container-lowest border border-outline-variant rounded-xl p-4 shadow-xs">
+                <p className="text-[11px] font-bold uppercase text-on-surface-variant">Tickets en Periodo</p>
+                <p className="text-2xl font-extrabold text-on-surface text-data-mono mt-1">{sales.length}</p>
+              </div>
+              <div className="bg-surface-container-lowest border border-outline-variant rounded-xl p-4 shadow-xs">
+                <p className="text-[11px] font-bold uppercase text-on-surface-variant">Importe de Productos</p>
+                <p className="text-2xl font-extrabold text-emerald-600 text-data-mono mt-1">
+                  ${filteredSoldRevenue.toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </p>
+              </div>
+            </div>
+
+            {/* Buscador + Modo de visualización */}
+            <div className="bg-surface-container-lowest border border-outline-variant rounded-xl p-3 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="relative flex-1 max-w-md">
+                <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-on-surface-variant" />
+                <input
+                  type="text"
+                  value={productSearch}
+                  onChange={(e) => setProductSearch(e.target.value)}
+                  placeholder="Buscar producto, SKU o categoría para verificar si se registró..."
+                  className="w-full pl-9 pr-8 py-2 rounded-lg border border-outline-variant bg-surface focus:border-primary outline-none text-body-sm"
+                />
+                {productSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setProductSearch('')}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-on-surface-variant hover:text-on-surface"
+                  >
+                    <X size={14} />
+                  </button>
+                )}
+              </div>
+
+              <div className="inline-flex bg-surface-container p-1 rounded-lg border border-outline-variant self-start sm:self-auto">
+                <button
+                  type="button"
+                  onClick={() => setProductsViewMode('grouped')}
+                  className={`px-3 py-1.5 rounded-md text-xs font-bold flex items-center gap-1.5 transition-all ${
+                    productsViewMode === 'grouped'
+                      ? 'bg-primary text-on-primary shadow-xs'
+                      : 'text-on-surface-variant hover:text-on-surface'
+                  }`}
+                >
+                  <Layers size={14} /> Agrupado por Producto
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setProductsViewMode('chronological')}
+                  className={`px-3 py-1.5 rounded-md text-xs font-bold flex items-center gap-1.5 transition-all ${
+                    productsViewMode === 'chronological'
+                      ? 'bg-primary text-on-primary shadow-xs'
+                      : 'text-on-surface-variant hover:text-on-surface'
+                  }`}
+                >
+                  <List size={14} /> Venta por Venta
+                </button>
+              </div>
+            </div>
+
+            {productsViewMode === 'grouped' ? (
+              <div className="bg-surface-container-lowest border border-outline-variant rounded-xl shadow-sm overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse min-w-[780px]">
+                    <thead className="bg-surface-container-low border-b border-outline-variant">
+                      <tr>
+                        <th className="p-4 text-label-caps text-on-surface-variant">Producto / Concepto</th>
+                        <th className="p-4 text-label-caps text-on-surface-variant text-center">Vendidos</th>
+                        <th className="p-4 text-label-caps text-on-surface-variant text-right">Precio Unit.</th>
+                        <th className="p-4 text-label-caps text-on-surface-variant text-right">Importe Total</th>
+                        <th className="p-4 text-label-caps text-on-surface-variant">Registrado en Tickets (clic para ver)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-outline-variant/30">
+                      {groupedSoldProducts.map(group => (
+                        <tr key={group.key} className="hover:bg-surface-container-low/60 transition-colors">
+                          <td className="p-4">
+                            <div className="flex items-center gap-3">
+                              <div className={`w-11 h-11 rounded-lg overflow-hidden shrink-0 flex items-center justify-center ${group.isCustom ? 'bg-emerald-500/15 text-emerald-700 border border-emerald-500/30' : 'bg-surface-variant'}`}>
+                                {group.isCustom ? (
+                                  <Coins size={20} />
+                                ) : group.image ? (
+                                  <img src={group.image} alt={group.name} className="w-full h-full object-cover" />
+                                ) : (
+                                  <ShoppingBag size={18} className="text-primary opacity-50" />
+                                )}
+                              </div>
+                              <div className="min-w-0">
+                                <p className="text-body-sm font-bold text-on-surface">{group.name}</p>
+                                <p className="text-[11px] text-on-surface-variant font-mono">
+                                  {group.sku} · <span className="font-sans">{group.category}</span>
+                                </p>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="p-4 text-center">
+                            <span className="inline-flex items-center justify-center px-3 py-1 rounded-full bg-primary/10 text-primary font-extrabold text-sm text-data-mono">
+                              {group.totalQty} {group.totalQty === 1 ? 'pza' : 'pzas'}
+                            </span>
+                            <span className="block text-[10px] text-on-surface-variant mt-1">
+                              en {group.ticketIds.size} {group.ticketIds.size === 1 ? 'ticket' : 'tickets'}
+                            </span>
+                          </td>
+                          <td className="p-4 text-right text-data-mono text-body-sm text-on-surface-variant whitespace-nowrap">
+                            {Math.abs(group.minPrice - group.maxPrice) < 0.01
+                              ? `$${group.minPrice.toFixed(2)}`
+                              : `$${group.minPrice.toFixed(2)} - $${group.maxPrice.toFixed(2)}`}
+                          </td>
+                          <td className="p-4 text-right text-data-mono font-bold text-primary whitespace-nowrap">
+                            ${group.totalAmount.toFixed(2)}
+                          </td>
+                          <td className="p-4">
+                            <div className="flex flex-wrap gap-1.5 max-w-md">
+                              {group.occurrences.map(occ => {
+                                const dt = new Date(occ.createdAt);
+                                const timeLabel = startDate === endDate
+                                  ? dt.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })
+                                  : dt.toLocaleString('es-MX', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+                                return (
+                                  <button
+                                    key={occ.id}
+                                    type="button"
+                                    onClick={() => handleViewTicket(occ.sale)}
+                                    className="px-2 py-1 rounded-md bg-surface border border-outline-variant hover:border-primary hover:bg-primary/10 text-[11px] text-on-surface-variant hover:text-primary transition-colors flex items-center gap-1"
+                                    title={`Abrir ticket #${occ.saleId.substring(0, 8).toUpperCase()} (${occ.paymentMethod})`}
+                                  >
+                                    <span className="font-mono font-bold">#{occ.saleId.substring(0, 6).toUpperCase()}</span>
+                                    <span>· {timeLabel}</span>
+                                    <span className="font-bold text-on-surface">
+                                      ({occ.qty}x ${occ.unitPrice.toFixed(2)})
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                      {groupedSoldProducts.length === 0 && (
+                        <tr>
+                          <td colSpan={5} className="p-10 text-center text-on-surface-variant">
+                            {productSearch
+                              ? `No se encontró ningún producto vendido que coincida con "${productSearch}" en este periodo.`
+                              : 'No hay productos vendidos registrados en el periodo seleccionado.'}
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ) : (
+              /* Vista Cronológica: Venta por Venta */
+              <div className="bg-surface-container-lowest border border-outline-variant rounded-xl shadow-sm overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse whitespace-nowrap min-w-[820px]">
+                    <thead className="bg-surface-container-low border-b border-outline-variant">
+                      <tr>
+                        <th className="p-4 text-label-caps text-on-surface-variant">Fecha / Hora</th>
+                        <th className="p-4 text-label-caps text-on-surface-variant">Producto / Concepto</th>
+                        <th className="p-4 text-label-caps text-on-surface-variant text-center">Cant.</th>
+                        <th className="p-4 text-label-caps text-on-surface-variant text-right">Precio Unit.</th>
+                        <th className="p-4 text-label-caps text-on-surface-variant text-right">Importe</th>
+                        <th className="p-4 text-label-caps text-on-surface-variant">Pago</th>
+                        <th className="p-4 text-label-caps text-on-surface-variant text-center">Ticket</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-outline-variant/30">
+                      {filteredSoldEntries.map(entry => (
+                        <tr
+                          key={entry.id}
+                          onClick={() => handleViewTicket(entry.sale)}
+                          className="hover:bg-surface-container-low transition-colors cursor-pointer"
+                        >
+                          <td className="p-4 text-body-sm text-on-surface-variant">
+                            {new Date(entry.createdAt).toLocaleString('es-MX', {
+                              day: '2-digit',
+                              month: '2-digit',
+                              year: 'numeric',
+                              hour: '2-digit',
+                              minute: '2-digit'
+                            })}
+                          </td>
+                          <td className="p-4">
+                            <div className="flex items-center gap-2.5">
+                              <div className={`w-9 h-9 rounded-lg overflow-hidden shrink-0 flex items-center justify-center ${entry.isCustom ? 'bg-emerald-500/15 text-emerald-700' : 'bg-surface-variant'}`}>
+                                {entry.isCustom ? (
+                                  <Coins size={16} />
+                                ) : entry.image ? (
+                                  <img src={entry.image} alt={entry.name} className="w-full h-full object-cover" />
+                                ) : (
+                                  <ShoppingBag size={15} className="text-primary opacity-50" />
+                                )}
+                              </div>
+                              <div>
+                                <p className="text-body-sm font-semibold text-on-surface">{entry.name}</p>
+                                <p className="text-[10px] font-mono text-on-surface-variant">{entry.sku}</p>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="p-4 text-center font-bold text-data-mono text-on-surface">
+                            {entry.qty}
+                          </td>
+                          <td className="p-4 text-right text-data-mono text-body-sm text-on-surface-variant">
+                            ${entry.unitPrice.toFixed(2)}
+                          </td>
+                          <td className="p-4 text-right text-data-mono font-bold text-primary">
+                            ${entry.subtotal.toFixed(2)}
+                          </td>
+                          <td className="p-4 text-body-sm text-on-surface-variant">
+                            {entry.paymentMethod}
+                          </td>
+                          <td className="p-4 text-center">
+                            <span className="px-2 py-1 rounded-md bg-surface-container border border-outline-variant text-xs font-mono font-bold text-primary">
+                              #{entry.saleId.substring(0, 8).toUpperCase()}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                      {filteredSoldEntries.length === 0 && (
+                        <tr>
+                          <td colSpan={7} className="p-10 text-center text-on-surface-variant">
+                            {productSearch
+                              ? `No se encontró ningún producto vendido que coincida con "${productSearch}" en este periodo.`
+                              : 'No hay productos vendidos registrados en el periodo seleccionado.'}
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>
